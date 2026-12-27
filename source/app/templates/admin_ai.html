@@ -1,0 +1,214 @@
+{% extends "base.html" %}
+{% block title %}IA / APIs{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>IA / APIs</h1>
+    <p class="muted">Proveedores y cadenas por tarea para el análisis de campañas, triaje, resumen del informe y consultas ad-hoc. Las claves API se guardan cifradas (AES-256-GCM con clave derivada de <code>APP_SECRET_KEY</code>) y nunca se muestran.</p>
+  </div>
+</div>
+
+{% if not has_master_key %}
+<p class="alert alert-error">APP_SECRET_KEY no está configurada: no se pueden cifrar claves API. Revisa <code>/opt/siem/.env</code>.</p>
+{% endif %}
+
+{% if probe_result %}
+<section class="card">
+  <h2>Prueba de conexión · {{ probe_result.profile }}</h2>
+  {% if probe_result.ok %}
+  <p class="alert alert-ok">{{ probe_result.detail }}</p>
+  {% else %}
+  <p class="alert alert-error">{{ probe_result.detail }}</p>
+  {% endif %}
+</section>
+{% endif %}
+
+{% if models_result %}
+<section class="card">
+  <h2>Modelos disponibles ({{ models_result.models|length }})</h2>
+  <p class="muted small">Endpoint: <code>{{ models_result.endpoint }}</code> · sugerido: <code>{{ models_result.suggested }}</code>{% if models_result.context %} · ventana detectada: <strong>{{ models_result.context }}</strong> tokens{% endif %}</p>
+  <form method="post" action="/admin/ai/profiles/{{ models_profile_id }}/apply-model" class="filters filters-inline">
+    <input type="hidden" name="context" value="{{ models_result.context }}">
+    <label class="grow">Modelo
+      <select name="model" required>
+        {% for m in models_result.models %}
+        <option value="{{ m.id }}" {{ 'selected' if m.id == models_result.suggested }}>{{ m.id }}{% if m.context %} · {{ m.context }} ctx{% endif %}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Aplicar modelo al perfil</button>
+    </div>
+  </form>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Perfiles de proveedor ({{ profiles|length }})</h2>
+  {% if profiles %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Nombre</th><th>Proveedor</th><th>Base URL</th><th>Modelo</th><th>Ventana</th><th>max_tokens</th><th>Timeout</th><th>Clave</th><th>Acciones</th></tr></thead>
+      <tbody>
+        {% for p in profiles %}
+        <tr>
+          <td><strong>{{ p.name }}</strong>{% if p.is_default %} <span class="badge status-new">predeterminado</span>{% endif %}</td>
+          <td>{{ p.provider }}</td>
+          <td class="mono small">{{ p.api_url or '—' }}</td>
+          <td class="mono small">{{ p.model or '—' }}</td>
+          <td class="mono small">{% if p.context_tokens %}{{ p.context_tokens }}{% else %}auto{% endif %}</td>
+          <td class="mono small">{{ p.max_tokens }}</td>
+          <td class="mono small">{{ p.timeout }} s</td>
+          <td class="small">
+            {% if profile_encrypted.get(p.id) %}<span class="badge status-analyzed">cifrada en BD</span>
+            {% elif profile_keys.get(p.id) %}<span class="badge status-new">variable de entorno</span>
+            {% else %}<span class="badge">sin clave</span>{% endif %}
+          </td>
+          <td class="nowrap backup-actions">
+            <a class="btn btn-sm" href="/admin/ai?edit={{ p.id }}">Editar</a>
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/test" class="inline-form"><button class="btn btn-sm" type="submit">Probar</button></form>
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/models" class="inline-form"><button class="btn btn-sm" type="submit">Listar modelos</button></form>
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/detect" class="inline-form"><button class="btn btn-sm" type="submit">Detectar ventana</button></form>
+            {% if not p.is_default %}
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/default" class="inline-form"><button class="btn btn-sm" type="submit">Predeterminado</button></form>
+            {% endif %}
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/delete" class="inline-form" data-confirm="¿Eliminar el perfil {{ p.name }}? Se quitará de las cadenas de tareas."><button class="btn btn-sm btn-danger" type="submit">Eliminar</button></form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">No hay perfiles IA todavía. Crea el primero abajo (o importa <code>config/ai.yaml</code> al arrancar).</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>{% if edit_profile %}Editar perfil «{{ edit_profile.name }}»{% else %}Nuevo perfil{% endif %}</h2>
+  <form method="post" action="/admin/ai/profiles/save" class="filters" autocomplete="off">
+    {% if edit_profile %}<input type="hidden" name="id" value="{{ edit_profile.id }}">{% endif %}
+    <label>Nombre
+      <input type="text" name="name" value="{{ edit_profile.name if edit_profile else '' }}" maxlength="80" required placeholder="p. ej. unsloth-local">
+    </label>
+    <label>Proveedor
+      <select name="provider" required>
+        {% for value, text in providers %}
+        <option value="{{ value }}" {{ 'selected' if (edit_profile and edit_profile.provider == value) else ('selected' if (not edit_profile and value == 'custom')) }}>{{ text }} ({{ value }})</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Base URL
+      <input type="text" name="api_url" value="{{ edit_profile.api_url if edit_profile else '' }}" class="mono" placeholder="http://10.0.0.198:8080 (raíz, sin /chat/completions)">
+    </label>
+    <label>Modelo / deployment
+      <input type="text" name="model" value="{{ edit_profile.model if edit_profile else '' }}" class="mono" placeholder="id exacto que sirve el servidor">
+    </label>
+    <label>API key {% if edit_profile and profile_encrypted.get(edit_profile.id) %}(guardada: deja vacío para conservar){% endif %}
+      <input type="password" name="api_key" value="" autocomplete="new-password" placeholder="se guarda cifrada; nunca se muestra">
+    </label>
+    <label>Variable de entorno de la clave (opcional)
+      <input type="text" name="api_key_env" value="{{ edit_profile.api_key_env if edit_profile else '' }}" class="mono" placeholder="UNSLOTH_API_KEY">
+    </label>
+    <label>max_tokens (techo de salida)
+      <input type="number" name="max_tokens" value="{{ edit_profile.max_tokens if edit_profile else 2048 }}" min="1" max="32768">
+    </label>
+    <label>context_tokens (0 = autodetectar)
+      <input type="number" name="context_tokens" value="{{ edit_profile.context_tokens if edit_profile else 0 }}" min="0" max="2000000">
+    </label>
+    <label>Timeout (s)
+      <input type="number" name="timeout" value="{{ edit_profile.timeout if edit_profile else 120 }}" min="5" max="3600">
+    </label>
+    <label class="inline-check"><input type="checkbox" name="is_default" value="1" {{ 'checked' if edit_profile and edit_profile.is_default }}> Predeterminado</label>
+    {% if edit_profile and profile_encrypted.get(edit_profile.id) %}
+    <label class="inline-check"><input type="checkbox" name="remove_key" value="1"> Borrar clave guardada</label>
+    {% endif %}
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Guardar perfil</button>
+      {% if edit_profile %}<a class="btn" href="/admin/ai">Cancelar</a>{% endif %}
+    </div>
+  </form>
+  <p class="muted small">«Probar» hace un ping corto (16 tokens, 20 s). «Listar modelos» consulta <code>/v1/models</code> o <code>/api/tags</code> y permite aplicar el elegido. «Detectar ventana» usa <code>/props</code> en llama.cpp locales o la ventana conocida del modelo.</p>
+</section>
+
+<section class="card">
+  <h2>Cadenas por tarea</h2>
+  <form method="post" action="/admin/ai/tasks/save">
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>Tarea</th><th>Cadena actual (orden de intento)</th><th>Perfiles de la cadena (orden 1, 2...; vacío = no usar)</th><th>Temperatura</th><th>Pensar (think)</th></tr></thead>
+        <tbody>
+          {% for t in tasks %}
+          <tr>
+            <td><strong>{{ t.label }}</strong><div class="small muted mono">{{ t.key }}</div></td>
+            <td class="small">{% if t.ordered %}{% for p in t.ordered %}{{ loop.index }}. <span class="mono">{{ p.name }}</span>{% if not loop.last %} → {% endif %}{% endfor %}{% else %}<span class="muted">(sin cadena: usa el predeterminado)</span>{% endif %}</td>
+            <td>
+              {% for p in profiles %}
+              <div class="order-row"><span class="mono small">{{ p.name }}</span>
+                <input type="number" name="order_{{ t.key }}_{{ p.id }}" min="1" max="9" value="{{ t.positions.get(p.id, '') }}" class="order-input" aria-label="Orden de {{ p.name }} en {{ t.key }}">
+              </div>
+              {% endfor %}
+            </td>
+            <td><input type="number" name="temp_{{ t.key }}" value="{{ t.temperature }}" min="0" max="2" step="0.05" class="order-input"></td>
+            <td><label class="inline-check"><input type="checkbox" name="think_{{ t.key }}" value="1" {{ 'checked' if t.think }}> permitir razonamiento</label></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="filter-actions" style="margin-top:.6rem">
+      <button class="btn btn-primary" type="submit" {{ 'disabled' if not profiles }}>Guardar tareas</button>
+      <span class="muted small">Si un perfil falla (red, HTTP, JSON o validación), se pasa al siguiente de la cadena. Con modelos locales pequeños el contexto se recorta o se trocea automáticamente (map-reduce) para que quepa en su ventana.</span>
+    </div>
+  </form>
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Trabajos IA recientes</h2>
+    {% if jobs %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>#</th><th>Tipo</th><th>Estado</th><th>Fase</th><th>Progreso</th><th>Objetivo</th><th>Error</th></tr></thead>
+        <tbody>
+          {% for j in jobs %}
+          <tr>
+            <td class="mono">{{ j.id }}</td><td class="mono small">{{ j.kind }}</td>
+            <td><span class="badge">{{ j.status }}</span></td>
+            <td class="small">{{ j.phase }}{% if j.parts_total > 1 %} ({{ j.parts_done }}/{{ j.parts_total }}){% endif %}</td>
+            <td class="mono small">{{ j.progress }}%</td>
+            <td class="mono small">{{ j.target }}</td>
+            <td class="small muted">{{ (j.error or '')[:120] }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<p class="empty">Sin trabajos todavía.</p>{% endif %}
+  </section>
+
+  <section class="card">
+    <h2>Últimas llamadas IA (telemetría)</h2>
+    {% if calls %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>Fecha (UTC)</th><th>Tarea</th><th>Perfil / modelo</th><th>ms</th><th>tokens est.</th><th>OK</th><th>Error</th></tr></thead>
+        <tbody>
+          {% for c in calls %}
+          <tr>
+            <td class="nowrap small">{{ c.created_at|dt_short }}</td>
+            <td class="mono small">{{ c.task }}</td>
+            <td class="small"><span class="mono">{{ c.profile }}</span><div class="muted mono">{{ c.model }}</div></td>
+            <td class="mono small">{{ c.ms }}</td>
+            <td class="mono small">{{ c.prompt_tokens_est }}/{{ c.max_tokens }}</td>
+            <td>{% if c.ok %}<span class="badge sev-baja">ok</span>{% else %}<span class="badge sev-critica">error</span>{% endif %}</td>
+            <td class="small muted">{{ (c.error or '')[:100] }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<p class="empty">Sin llamadas registradas todavía.</p>{% endif %}
+  </section>
+</div>
+{% endblock %}

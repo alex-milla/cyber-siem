@@ -426,6 +426,7 @@ def campaigns_page(
 
 CAMPAIGN_OK_MESSAGES = {
     "analyzed": "Análisis con IA completado.",
+    "queued": "Análisis con IA en cola; el resultado aparecerá aquí al terminar.",
 }
 
 
@@ -447,6 +448,7 @@ def _render_campaign_detail(
     *,
     message: str | None = None,
     error: str | None = None,
+    job: Any = None,
     status_code: int = 200,
 ):
     campaign = session.get(Campaign, campaign_id)
@@ -503,9 +505,31 @@ def _render_campaign_detail(
             "zone_meta": meta,
             "message": message,
             "error": error,
+            "job": job,
+            "reload_url": f"/campaigns/{campaign_id}{scope.qs()}",
         },
         status_code=status_code,
     )
+
+
+def _visible_job(session: Session, user: User, job_param: str, *, kind: str, target: str | None = None):
+    """Devuelve el LlmJob si el usuario puede verlo (propietario o admin) y es del tipo indicado."""
+    from app.models import LlmJob
+
+    raw = (job_param or "").strip()
+    if not raw:
+        return None
+    job_id = _parse_int(raw)
+    if job_id is None:
+        return None
+    job = session.get(LlmJob, job_id)
+    if job is None or job.kind != kind:
+        return None
+    if user.role != "admin" and job.requested_by != user.id:
+        return None
+    if target is not None and job.target != target:
+        return None
+    return job
 
 
 @router.get("/campaigns/{campaign_id}")
@@ -515,11 +539,13 @@ def campaign_detail(
     tenant: str = "",
     zone: str = "",
     ok: str = "",
+    job: str = "",
     user: User = Depends(current_user),
     session: Session = Depends(get_db),
     ch: Any = Depends(get_ch),
 ):
     scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    visible_job = _visible_job(session, user, job, kind="analyze_campaign", target=campaign_id)
     return _render_campaign_detail(
         request,
         campaign_id,
@@ -528,6 +554,7 @@ def campaign_detail(
         session,
         ch,
         message=CAMPAIGN_OK_MESSAGES.get(ok),
+        job=visible_job,
     )
 
 
@@ -541,7 +568,7 @@ def campaign_analyze(
     session: Session = Depends(get_db),
     ch: Any = Depends(get_ch),
 ):
-    """Lanza el análisis IA de la campaña (síncrono) y vuelve al detalle."""
+    """Encola el análisis IA de la campaña en segundo plano y vuelve al detalle con el job."""
     scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
     if ch is None:
         return _render_campaign_detail(
@@ -554,23 +581,21 @@ def campaign_analyze(
             error="ClickHouse no disponible: no se puede analizar la campaña con IA.",
             status_code=503,
         )
-    from ai import router as ai_router
+    from ai import jobs as ai_jobs
 
     try:
-        ai_router.analyze_campaign(campaign_id, session=session, ch=ch)
-    except ai_router.AiError as exc:
-        logger.warning("campaign_analyze %s: %s", campaign_id, exc)
-        return _render_campaign_detail(
-            request,
-            campaign_id,
-            scope,
-            user,
-            session,
-            ch,
-            error=f"No se pudo analizar con IA: {exc}",
-            status_code=502,
+        queued = ai_jobs.enqueue_job(
+            session, kind="analyze_campaign", target=campaign_id,
+            params={"campaign_id": campaign_id, "user_id": user.id, "username": user.username},
+            requested_by=user.id, username=user.username,
         )
-    return RedirectResponse(f"/campaigns/{campaign_id}{scope.qs(ok='analyzed')}", status_code=303)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("campaign_analyze: no se pudo encolar")
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, ch,
+            error=f"No se pudo encolar el análisis con IA: {exc}", status_code=500,
+        )
+    return RedirectResponse(f"/campaigns/{campaign_id}{scope.qs(ok='queued', job=queued.id)}", status_code=303)
 
 
 @router.post("/campaigns/{campaign_id}/status")
@@ -831,6 +856,7 @@ def users_delete(
 
 ASK_OK_MESSAGES = {
     "answered": "Consulta respondida.",
+    "queued": "Consulta en cola; la respuesta aparecerá en el historial al terminar.",
 }
 ASK_HISTORY_LIMIT = 20
 
@@ -855,6 +881,7 @@ def _ask_page(
     error: str | None = None,
     ok: str = "",
     question: str = "",
+    job: Any = None,
     status_code: int = 200,
 ):
     from ai import router as ai_router
@@ -870,6 +897,8 @@ def _ask_page(
             "question": question,
             "history": _ask_history(session, user),
             "max_length": ai_router.MAX_QUESTION_LENGTH,
+            "job": job,
+            "reload_url": "/consultas" + scope.qs(),
         },
         status_code=status_code,
     )
@@ -881,11 +910,13 @@ def ask_page(
     tenant: str = "",
     zone: str = "",
     ok: str = "",
+    job: str = "",
     user: User = Depends(current_user),
     session: Session = Depends(get_db),
 ):
     scope = _scope(session, user, tenant, zone)
-    return _ask_page(request, session, user, scope, ok=ok)
+    visible_job = _visible_job(session, user, job, kind="ask")
+    return _ask_page(request, session, user, scope, ok=ok, job=visible_job)
 
 
 @router.post("/consultas")
@@ -918,17 +949,21 @@ def ask_submit(
             error="ClickHouse no disponible: no se pueden consultar los datos para responder.",
             question=raw_question, status_code=503,
         )
+    from ai import jobs as ai_jobs
+
     try:
-        ai_router.ask_question(raw_question, user=user, session=session, ch=ch, zone_ids=scope.zone_ids)
-    except ai_router.QuestionError as exc:
-        return _ask_page(request, session, user, scope, error=str(exc), question=raw_question, status_code=400)
-    except ai_router.AiError as exc:
-        logger.warning("ask_submit: %s", exc)
-        return _ask_page(
-            request, session, user, scope,
-            error=f"No se pudo responder la consulta: {exc}", question=raw_question, status_code=502,
+        queued = ai_jobs.enqueue_job(
+            session, kind="ask", target="ask",
+            params={
+                "question": raw_question, "zone_ids": list(scope.zone_ids),
+                "user_id": user.id, "username": user.username,
+            },
+            requested_by=user.id, username=user.username,
         )
-    return RedirectResponse("/consultas" + scope.qs(ok="answered"), status_code=303)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("ask_submit: no se pudo encolar")
+        return _ask_page(request, session, user, scope, error=f"No se pudo encolar la consulta: {exc}", question=raw_question, status_code=500)
+    return RedirectResponse("/consultas" + scope.qs(ok="queued", job=queued.id), status_code=303)
 
 
 # --------------------------------------------------------------------------- informes (semanal MD/HTML/PDF)

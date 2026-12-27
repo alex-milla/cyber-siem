@@ -630,8 +630,15 @@ def render_systemd_units(base_dir: Path, systemd_dir: Path | None) -> list[str]:
     return rendered
 
 
-def _copy_tree_merge(src_dir: Path, dst_dir: Path, *, preserve: set[str] | None = None) -> None:
+def _copy_tree_merge(
+    src_dir: Path,
+    dst_dir: Path,
+    *,
+    preserve: set[str] | None = None,
+    preserve_dirs: set[str] | None = None,
+) -> None:
     preserve = preserve or set()
+    preserve_dirs = preserve_dirs or set()
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in src_dir.rglob("*"):
         rel = item.relative_to(src_dir)
@@ -641,7 +648,7 @@ def _copy_tree_merge(src_dir: Path, dst_dir: Path, *, preserve: set[str] | None 
             (dst_dir / rel).mkdir(parents=True, exist_ok=True)
             continue
         target = dst_dir / rel
-        if rel.as_posix() in preserve and target.exists():
+        if target.exists() and (rel.as_posix() in preserve or (rel.parts and rel.parts[0] in preserve_dirs)):
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(item, target)
@@ -662,8 +669,11 @@ def swap_code(src: Path, base_dir: Path) -> None:
         if name in REPLACE_DIRS or name in PROTECTED_NAMES:
             continue
         if item.is_dir():
-            preserve = {"config.yaml"} if name == "config" else None
-            _copy_tree_merge(item, base_dir / name, preserve=preserve)
+            if name == "config":
+                # No pisar la configuración del usuario: config.yaml, ai.yaml y reglas existentes
+                _copy_tree_merge(item, base_dir / name, preserve={"config.yaml", "ai.yaml"}, preserve_dirs={"rules"})
+            else:
+                _copy_tree_merge(item, base_dir / name)
         elif item.is_file():
             shutil.copy2(item, base_dir / name)
 

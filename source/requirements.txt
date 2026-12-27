@@ -8,6 +8,7 @@ itsdangerous>=2.1
 passlib[bcrypt]>=1.7.4
 bcrypt>=4.0,<5
 httpx>=0.28
+cryptography>=42
 pydantic>=2.13
 pydantic-settings>=2.6
 PyYAML>=6.0

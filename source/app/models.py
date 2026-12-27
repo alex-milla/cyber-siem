@@ -85,6 +85,91 @@ class Ioc(SQLModel, table=True):
     created_at: datetime
 
 
+class LlmProfile(SQLModel, table=True):
+    """Perfil de proveedor IA configurable desde la consola (clave cifrada AES-256-GCM)."""
+
+    __tablename__ = "llm_profile"
+
+    id: int | None = Field(default=None, primary_key=True)
+    name: str = Field(unique=True, index=True)
+    provider: str = "custom"  # openai|anthropic|azure|ollama|ollama_cloud|gemini|mistral|nvidia|meta|custom
+    api_url: str = ""
+    api_key_encrypted: str = ""
+    api_key_env: str = ""
+    model: str = ""
+    max_tokens: int = 2048
+    context_tokens: int = 0  # 0 = autodetectar (/props o ventana conocida)
+    timeout: int = 120
+    is_default: bool = False
+    created_at: datetime
+    updated_at: datetime
+
+
+class LlmTaskConfig(SQLModel, table=True):
+    """Cadena de perfiles (fallback) y parámetros por tarea IA."""
+
+    __tablename__ = "llm_task"
+
+    task: str = Field(primary_key=True)
+    chain_json: str = "[]"
+    temperature: float = 0.2
+    think: bool = False
+    updated_at: datetime | None = None
+
+
+class LlmJob(SQLModel, table=True):
+    """Trabajo IA en segundo plano (cola única; progreso por partes)."""
+
+    __tablename__ = "llm_job"
+
+    id: int | None = Field(default=None, primary_key=True)
+    kind: str  # analyze_campaign | ask
+    status: str = "queued"  # queued | running | done | failed | cancelled
+    phase: str = ""
+    progress: int = 0
+    parts_total: int = 0
+    parts_done: int = 0
+    target: str = ""
+    params_json: str = "{}"
+    result_json: str = ""
+    error: str | None = None
+    requested_by: int | None = None
+    requested_username: str = ""
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class LlmLock(SQLModel, table=True):
+    """Cerrojo global de IA (fila única, TTL) para no saturar la GPU."""
+
+    __tablename__ = "llm_lock"
+
+    id: int = Field(default=1, primary_key=True)
+    owner: str = ""
+    task_name: str = ""
+    started_at: datetime | None = None
+    expires_at: float = 0.0
+
+
+class LlmCallLog(SQLModel, table=True):
+    """Telemetría por llamada IA (sin secretos)."""
+
+    __tablename__ = "llm_call_log"
+
+    id: int | None = Field(default=None, primary_key=True)
+    task: str = ""
+    profile: str = ""
+    provider: str = ""
+    model: str = ""
+    ms: int = 0
+    prompt_tokens_est: int = 0
+    max_tokens: int = 0
+    ok: bool = False
+    error: str | None = None
+    created_at: datetime
+
+
 class PollState(SQLModel, table=True):
     zone_id: str = Field(primary_key=True)
     last_ts: datetime  # aware UTC; hasta dónde se ingirió en la última pasada correcta

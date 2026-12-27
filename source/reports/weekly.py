@@ -173,11 +173,20 @@ def run_ai_summary(
     config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resumen ejecutivo IA del informe (tarea `resumen_informe`). Nunca lanza: si falla devuelve error."""
-    payload = json.dumps(_build_ai_input(week_start, week_end, data, scope_label), ensure_ascii=False)
+    ai_input = _build_ai_input(week_start, week_end, data, scope_label)
+    payload = json.dumps(ai_input, ensure_ascii=False)
+    parts = [
+        json.dumps({k: ai_input[k] for k in ("periodo", "ambito", "totales", "dominios")}, ensure_ascii=False),
+        json.dumps({"periodo": ai_input["periodo"], "campanas_confirmadas": ai_input["campanas_confirmadas"]}, ensure_ascii=False),
+    ]
     try:
         from ai import router as ai_router
 
-        result = ai_router.run_text_task(AI_SUMMARY_TASK, AI_SUMMARY_SYSTEM_PROMPT, payload, config=config)
+        result = ai_router.run_text_task(
+            AI_SUMMARY_TASK, AI_SUMMARY_SYSTEM_PROMPT, payload, config=config,
+            parts=parts,
+            part_header="PARTE {i}/{n} del resumen semanal del SIEM (JSON). Extrae solo lo relevante de esta parte para el resumen ejecutivo.",
+        )
         text = str(result["text"])
         html: Any = ""
         try:

@@ -1,0 +1,759 @@
+"""Configuración IA en SQLite (perfiles con clave cifrada, tareas), ejecución con
+presupuesto de contexto/pipeline y cerrojo global.
+
+- `seed_from_yaml_if_empty()`: importa `config/ai.yaml` la primera vez.
+- `execute_task()`: resuelve la cadena de perfiles de la tarea, ajusta cada
+  llamada a la ventana del modelo (`window_fit`) y, para tareas de texto con
+  contexto grande, usa el pipeline map-reduce (`ai/pipeline.py`) para que todo
+  quepa en modelos locales pequeños.
+- `llm_lock()`: cerrojo global (SQLite, con TTL) para que web, timers y CLI no
+  usen la GPU a la vez.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import os
+import threading
+import time
+from typing import Any, Iterator
+
+import yaml
+from sqlmodel import select
+
+from ai.client import (
+    AiProvider,
+    detect_provider_context,
+    list_provider_models,
+    probe_provider,
+)
+from ai.crypto import KeyCryptoError, decrypt_secret, encrypt_secret
+from ai.transport import (
+    PROVIDERS,
+    estimate_tokens,
+    extract_json_block,
+    is_public_provider,
+    known_context_window,
+    strip_thinking,
+    window_fit,
+)
+from app.timeutils import ch_param, ensure_utc, iso_z, utcnow
+from config_loader import BASE_DIR
+
+logger = logging.getLogger("siem.ai.registry")
+
+TASKS_CATALOG: list[tuple[str, str]] = [
+    ("analisis_profundo", "Análisis de campaña (botón «Analizar con IA»)"),
+    ("triage_diario", "Triaje diario de campañas (siem-triage 06:15)"),
+    ("resumen_informe", "Resumen ejecutivo del informe semanal"),
+    ("consulta_adhoc", "Consultas ad-hoc en lenguaje natural (/consultas)"),
+]
+TASK_KEYS = [t for t, _ in TASKS_CATALOG]
+_WINDOW_CACHE: dict[tuple, int] = {}
+_LOCK_THREAD = threading.Lock()
+
+
+class ConfigError(ValueError):
+    """Configuración IA inválida (nombre duplicado, campos fuera de rango...)."""
+
+
+# --------------------------------------------------------------------------- perfiles
+
+
+def list_profiles(session: Any) -> list[Any]:
+    from app.models import LlmProfile
+
+    return list(session.exec(select(LlmProfile).order_by(LlmProfile.name)).all())
+
+
+def get_profile(session: Any, profile_id: int | None) -> Any | None:
+    from app.models import LlmProfile
+
+    if profile_id is None:
+        return None
+    return session.get(LlmProfile, int(profile_id))
+
+
+def profile_api_key(profile: Any) -> str:
+    """Clave efectiva del perfil: la cifrada en BD o, si no hay, la variable de entorno."""
+    enc = (getattr(profile, "api_key_encrypted", "") or "").strip()
+    if enc:
+        try:
+            value = decrypt_secret(enc)
+            if value:
+                return value
+        except KeyCryptoError as exc:
+            logger.warning("perfil %s: %s", getattr(profile, "name", "?"), exc)
+    env_name = (getattr(profile, "api_key_env", "") or "").strip()
+    if env_name:
+        raw = os.environ.get(env_name, "")
+        if raw.strip() and raw.strip() != "change_me":
+            return raw.strip()
+    return ""
+
+
+def profile_has_key(profile: Any) -> bool:
+    return bool(profile_api_key(profile))
+
+
+def _provider_kind_from_yaml(name: str, pcfg: dict[str, Any]) -> str:
+    base = str(pcfg.get("base_url") or "").lower()
+    if "anthropic.com" in base:
+        return "anthropic"
+    if "openai.azure.com" in base:
+        return "azure"
+    if "api.openai.com" in base:
+        return "openai"
+    if "mistral.ai" in base:
+        return "mistral"
+    if "generativelanguage.googleapis.com" in base:
+        return "gemini"
+    if "nvidia.com" in base:
+        return "nvidia"
+    if "meta.ai" in base:
+        return "meta"
+    if "ollama.com" in base:
+        return "ollama_cloud"
+    return "custom"
+
+
+def seed_from_yaml_if_empty(session: Any) -> bool:
+    """Importa `config/ai.yaml` a las tablas IA si aún no hay perfiles."""
+    from app.models import LlmProfile, LlmTaskConfig
+
+    if session.exec(select(LlmProfile)).first() is not None:
+        return False
+    path = BASE_DIR / "config" / "ai.yaml"
+    if not path.is_file():
+        return False
+    try:
+        cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        logger.warning("no se pudo leer %s para la semilla IA: %s", path, exc)
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    providers_cfg = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    profiles: dict[tuple[str, str], Any] = {}
+    used_names: set[str] = set()
+    now = utcnow()
+
+    def ensure_profile(pname: str, model: str) -> Any | None:
+        key = (pname, model)
+        if key in profiles:
+            return profiles[key]
+        pcfg = providers_cfg.get(pname)
+        if not isinstance(pcfg, dict):
+            return None
+        base = str(pcfg.get("base_url") or "")
+        env_name = str(pcfg.get("api_key_env") or "")
+        env_val = os.environ.get(env_name, "") if env_name else ""
+        encrypted = ""
+        if env_val.strip() and env_val.strip() != "change_me":
+            try:
+                encrypted = encrypt_secret(env_val.strip())
+            except KeyCryptoError as exc:
+                logger.warning("semilla IA: no se pudo cifrar la clave de %s (%s); se usará %s", pname, exc, env_name)
+        models = pcfg.get("models") if isinstance(pcfg.get("models"), list) else []
+        first_model = str(models[0]) if models else model
+        raw_name = pname if model == first_model else f"{pname}:{model}"
+        name = raw_name[:80]
+        suffix = 2
+        while name in used_names:
+            name = f"{raw_name[:74]} ({suffix})"
+            suffix += 1
+        used_names.add(name)
+        profile = LlmProfile(
+            name=name,
+            provider=_provider_kind_from_yaml(pname, pcfg),
+            api_url=base,
+            api_key_encrypted=encrypted,
+            api_key_env=env_name,
+            model=model,
+            max_tokens=2048,
+            context_tokens=0,
+            timeout=int(pcfg.get("timeout") or 300),
+            is_default=not profiles,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(profile)
+        session.flush()
+        profiles[key] = profile
+        return profile
+
+    for pname, pcfg in providers_cfg.items():
+        if not isinstance(pcfg, dict):
+            continue
+        models = pcfg.get("models") if isinstance(pcfg.get("models"), list) else []
+        if models:
+            ensure_profile(str(pname), str(models[0]))
+
+    tasks_cfg = cfg.get("tasks") if isinstance(cfg.get("tasks"), dict) else {}
+    for task_name, tcfg in tasks_cfg.items():
+        if not isinstance(tcfg, dict):
+            continue
+        chain = tcfg.get("chain") if isinstance(tcfg.get("chain"), list) else []
+        ids: list[int] = []
+        for entry in chain:
+            pname, sep, model = str(entry).partition(":")
+            if not sep:
+                continue
+            profile = ensure_profile(pname.strip(), model.strip())
+            if profile is not None and int(profile.id) not in ids:
+                ids.append(int(profile.id))
+        if ids and task_name not in TASK_KEYS:
+            # Solo las tareas conocidas por el código se usan; se importan igualmente si aparecen
+            pass
+        if ids:
+            session.add(LlmTaskConfig(
+                task=str(task_name), chain_json=json.dumps(ids),
+                temperature=float(tcfg.get("temperature", 0.2)), think=False, updated_at=now,
+            ))
+    session.commit()
+    logger.info("semilla IA importada de config/ai.yaml: %d perfiles, %d tareas", len(profiles), len(tasks_cfg))
+    return True
+
+
+def ensure_ai_ready(session: Any) -> None:
+    seed_from_yaml_if_empty(session)
+
+
+def save_profile(
+    session: Any,
+    *,
+    profile_id: int | None = None,
+    name: str,
+    provider: str,
+    api_url: str = "",
+    model: str = "",
+    api_key: str | None = None,
+    api_key_env: str = "",
+    max_tokens: int = 2048,
+    context_tokens: int = 0,
+    timeout: int = 120,
+    is_default: bool = False,
+) -> Any:
+    """Crea o actualiza un perfil IA. `api_key=None` conserva la clave existente."""
+    from app.models import LlmProfile
+
+    name = (name or "").strip()
+    provider = (provider or "").strip().lower()
+    api_url = (api_url or "").strip().rstrip("/")
+    model = (model or "").strip()
+    api_key_env = (api_key_env or "").strip()
+    if not name or len(name) > 80:
+        raise ConfigError("El nombre del perfil es obligatorio (máx. 80 caracteres).")
+    if provider not in PROVIDERS:
+        raise ConfigError(f"Proveedor no válido: {provider!r}")
+    try:
+        max_tokens = int(max_tokens)
+        context_tokens = int(context_tokens)
+        timeout = int(timeout)
+    except (TypeError, ValueError):
+        raise ConfigError("max_tokens, context_tokens y timeout deben ser enteros.")
+    if not (1 <= max_tokens <= 32768):
+        raise ConfigError("max_tokens debe estar entre 1 y 32768.")
+    if not (0 <= context_tokens <= 2_000_000):
+        raise ConfigError("context_tokens debe estar entre 0 (auto) y 2.000.000.")
+    if not (5 <= timeout <= 3600):
+        raise ConfigError("timeout debe estar entre 5 y 3600 segundos.")
+    if provider != "azure" and not model:
+        raise ConfigError("El modelo es obligatorio (en Azure, el nombre del deployment).")
+    existing = session.get(LlmProfile, int(profile_id)) if profile_id else None
+    clash = session.exec(select(LlmProfile).where(LlmProfile.name == name)).first()
+    if clash is not None and (existing is None or clash.id != existing.id):
+        raise ConfigError(f"Ya existe un perfil llamado «{name}».")
+    now = utcnow()
+    if existing is None:
+        profile = LlmProfile(name=name, created_at=now, updated_at=now)
+    else:
+        profile = existing
+    profile.name = name
+    profile.provider = provider
+    profile.api_url = api_url
+    profile.model = model
+    profile.api_key_env = api_key_env
+    profile.max_tokens = max_tokens
+    profile.context_tokens = context_tokens
+    profile.timeout = timeout
+    profile.updated_at = now
+    if api_key is not None and api_key != "":
+        profile.api_key_encrypted = encrypt_secret(api_key.strip())
+    if is_default:
+        for other in session.exec(select(LlmProfile)).all():
+            if other.id != profile.id and other.is_default:
+                other.is_default = False
+                session.add(other)
+        profile.is_default = True
+    session.add(profile)
+    session.flush()
+    if session.exec(select(LlmProfile).where(LlmProfile.is_default == True)).first() is None:  # noqa: E712
+        profile.is_default = True
+        session.add(profile)
+    session.commit()
+    session.refresh(profile)
+    return profile
+
+
+def set_default_profile(session: Any, profile_id: int) -> None:
+    from app.models import LlmProfile
+
+    target = session.get(LlmProfile, int(profile_id))
+    if target is None:
+        raise ConfigError("Perfil no encontrado.")
+    for other in session.exec(select(LlmProfile)).all():
+        value = other.id == target.id
+        if other.is_default != value:
+            other.is_default = value
+            session.add(other)
+    session.commit()
+
+
+def _chain_ids(row: Any) -> list[int]:
+    try:
+        data = json.loads(row.chain_json or "[]")
+        return [int(x) for x in data] if isinstance(data, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def save_task_config(session: Any, task: str, profile_ids: list[int], temperature: float, think: bool) -> None:
+    from app.models import LlmProfile, LlmTaskConfig
+
+    if task not in TASK_KEYS:
+        raise ConfigError(f"Tarea IA no válida: {task!r}")
+    ids: list[int] = []
+    for pid in profile_ids:
+        profile = session.get(LlmProfile, int(pid))
+        if profile is not None and int(profile.id) not in ids:
+            ids.append(int(profile.id))
+    if not ids:
+        raise ConfigError(f"La tarea «{task}» necesita al menos un perfil en la cadena.")
+    try:
+        temperature = float(temperature)
+    except (TypeError, ValueError):
+        raise ConfigError("Temperatura no válida.")
+    if not (0.0 <= temperature <= 2.0):
+        raise ConfigError("La temperatura debe estar entre 0 y 2.")
+    row = session.get(LlmTaskConfig, task)
+    if row is None:
+        row = LlmTaskConfig(task=task)
+    row.chain_json = json.dumps(ids)
+    row.temperature = temperature
+    row.think = bool(think)
+    row.updated_at = utcnow()
+    session.add(row)
+    session.commit()
+
+
+def delete_profile(session: Any, profile_id: int) -> None:
+    from app.models import LlmProfile, LlmTaskConfig
+
+    profile = session.get(LlmProfile, int(profile_id))
+    if profile is None:
+        raise ConfigError("Perfil no encontrado.")
+    # Quitar de las cadenas; si alguna tarea se queda vacía, impedir el borrado
+    changes: list[Any] = []
+    for row in session.exec(select(LlmTaskConfig)).all():
+        ids = _chain_ids(row)
+        if profile.id in ids:
+            remaining = [pid for pid in ids if pid != profile.id]
+            if not remaining:
+                raise ConfigError(f"No se puede borrar: la tarea «{row.task}» se quedaría sin perfiles.")
+            changes.append((row, remaining))
+    for row, remaining in changes:
+        row.chain_json = json.dumps(remaining)
+        row.updated_at = utcnow()
+        session.add(row)
+    if profile.is_default:
+        replacement = next((p for p in list_profiles(session) if p.id != profile.id), None)
+        if replacement is not None:
+            replacement.is_default = True
+            session.add(replacement)
+    session.delete(profile)
+    session.commit()
+
+
+def task_config(session: Any, task: str) -> dict[str, Any]:
+    """Config efectiva de una tarea: {profiles, temperature, think}."""
+    from app.models import LlmProfile, LlmTaskConfig
+
+    ensure_ai_ready(session)
+    row = session.get(LlmTaskConfig, task)
+    profiles: list[Any] = []
+    temperature = 0.2
+    think = False
+    if row is not None:
+        for pid in _chain_ids(row):
+            profile = session.get(LlmProfile, pid)
+            if profile is not None:
+                profiles.append(profile)
+        temperature = float(row.temperature if row.temperature is not None else 0.2)
+        think = bool(row.think)
+    if not profiles:
+        default = session.exec(select(LlmProfile).where(LlmProfile.is_default == True)).first()  # noqa: E712
+        if default is None:
+            default = session.exec(select(LlmProfile).order_by(LlmProfile.id)).first()
+        if default is not None:
+            profiles = [default]
+    return {"profiles": profiles, "temperature": temperature, "think": think}
+
+
+# --------------------------------------------------------------------------- ventana / cfg de proveedor
+
+
+def build_provider_cfg(profile: Any, *, think: bool, max_tokens: int | None = None, timeout: float | None = None) -> dict[str, Any]:
+    privacy = "public" if is_public_provider(profile.provider, profile.api_url) else "local"
+    return {
+        "provider": profile.provider,
+        "base_url": profile.api_url,
+        "api_url": profile.api_url,
+        "api_key_env": profile.api_key_env,
+        "api_key": profile_api_key(profile),
+        "privacy": privacy,
+        "redact": privacy == "public",
+        "timeout": float(timeout if timeout is not None else (profile.timeout or 120)),
+        "think": bool(think),
+        "max_tokens": int(max_tokens if max_tokens is not None else (profile.max_tokens or 2048)),
+        "max_tokens_cap": int(profile.max_tokens or 2048),
+        "model": profile.model,
+        "context_tokens": int(profile.context_tokens or 0),
+    }
+
+
+def profile_window_tokens(profile: Any, cfg: dict[str, Any] | None = None) -> int:
+    declared = int(getattr(profile, "context_tokens", 0) or 0)
+    if declared > 0:
+        return declared
+    key = (profile.provider, profile.api_url, profile.model)
+    if key in _WINDOW_CACHE:
+        return _WINDOW_CACHE[key]
+    cfg = cfg or build_provider_cfg(profile, think=False)
+    try:
+        ctx = detect_provider_context(cfg, timeout=2.0)
+    except Exception:  # noqa: BLE001
+        ctx = known_context_window(profile.model)
+    _WINDOW_CACHE[key] = int(ctx or 0)
+    return int(ctx or 0)
+
+
+# --------------------------------------------------------------------------- cerrojo / telemetría
+
+
+@contextlib.contextmanager
+def llm_lock(session: Any, owner: str, task_name: str, *, ttl: float = 1800.0, wait: float | None = None) -> Iterator[None]:
+    """Cerrojo global de IA (fila única `llm_lock`, TTL). Lanza AiError si no se obtiene."""
+    from app.models import LlmLock
+
+    wait_s = float(os.environ.get("LLM_LOCK_WAIT", "120") if wait is None else wait)
+    deadline = time.monotonic() + max(0.0, wait_s)
+    with _LOCK_THREAD:
+        while True:
+            row = session.get(LlmLock, 1)
+            now = time.time()
+            if row is None or not row.owner or float(row.expires_at or 0) < now or row.owner == owner:
+                if row is None:
+                    row = LlmLock(id=1)
+                row.owner = owner
+                row.task_name = task_name
+                row.started_at = utcnow()
+                row.expires_at = now + ttl
+                session.add(row)
+                session.commit()
+                break
+            if time.monotonic() >= deadline:
+                busy = f"{row.owner} · {row.task_name}" if row else "otro proceso"
+                raise _ai_error(f"Otro trabajo de IA está en curso ({busy}). Inténtalo de nuevo en unos minutos.")
+            session.expire_all()
+            time.sleep(0.25)
+    try:
+        yield
+    finally:
+        try:
+            row = session.get(LlmLock, 1)
+            if row is not None and row.owner == owner:
+                row.owner = ""
+                row.task_name = ""
+                row.expires_at = 0.0
+                session.add(row)
+                session.commit()
+        except Exception:  # noqa: BLE001
+            try:
+                session.rollback()
+            except Exception:
+                pass
+
+
+def log_call(session: Any, *, task: str, profile: str, provider: str, model: str, ms: int,
+             prompt_tokens_est: int, max_tokens: int, ok: bool, error: str | None) -> None:
+    from app.models import LlmCallLog
+
+    try:
+        session.add(LlmCallLog(
+            task=task, profile=profile[:120], provider=provider[:40], model=model[:200], ms=int(ms),
+            prompt_tokens_est=int(prompt_tokens_est), max_tokens=int(max_tokens), ok=bool(ok),
+            error=(error[:500] if error else None), created_at=utcnow(),
+        ))
+        session.commit()
+    except Exception:  # noqa: BLE001 - la telemetría nunca rompe la llamada
+        try:
+            session.rollback()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- ejecución
+
+
+def _ai_error(message: str) -> Exception:
+    from ai.router import AiError
+
+    return AiError(message)
+
+
+def _clean_text(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("respuesta vacía")
+    if text.startswith("```") and text.endswith("```") and text.count("```") == 2:
+        lines = text.splitlines()
+        text = "\n".join(lines[1:-1]).strip() or text
+    return text
+
+
+def _transform(mode: str, validators: dict[str, type] | None, task: str, raw: str) -> dict[str, Any]:
+    if mode == "json":
+        schema = (validators or {}).get(task)
+        if schema is None:
+            raise _ai_error(f"Sin esquema de validación para la tarea: {task}")
+        return {"validated": schema.model_validate(extract_json_block(raw))}
+    return {"text": _clean_text(raw)}
+
+
+def _call_chain_once(
+    profiles: list[Any], task: str, system: str, user: str, *, temperature: float, think: bool,
+    mode: str, validators: dict[str, type] | None, session: Any,
+    max_tokens_cap: int | None = None, on_profile_error: Any = None,
+) -> dict[str, Any]:
+    """Prueba la cadena de perfiles para una llamada concreta (con window_fit por perfil)."""
+    errors: list[str] = []
+    for profile in profiles:
+        cap = int(profile.max_tokens or 2048)
+        if max_tokens_cap is not None:
+            cap = min(cap, int(max_tokens_cap))
+        cfg = build_provider_cfg(profile, think=think, max_tokens=cap)
+        window = profile_window_tokens(profile, cfg)
+        fit = window_fit(system, user, cap, window)
+        cfg["max_tokens"] = fit["max_tokens"]
+        t0 = time.monotonic()
+        try:
+            provider = AiProvider(profile.name, cfg)
+            raw = provider.chat(fit["system"], fit["user"], profile.model, temperature, json_mode=(mode == "json"))
+            result = _transform(mode, validators, task, raw)
+            log_call(
+                session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
+                ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
+                max_tokens=fit["max_tokens"], ok=True, error=None,
+            )
+            return {
+                "provider": profile.name, "profile_id": profile.id, "provider_kind": profile.provider,
+                "model": profile.model, "clipped": fit["clipped"], "notice": fit["notice"],
+                "prompt_tokens_est": fit["prompt_tokens"], "max_tokens": fit["max_tokens"],
+                "window": window, **result,
+            }
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{profile.name}:{profile.model} -> {type(exc).__name__}: {exc}"
+            errors.append(msg)
+            logger.warning("IA tarea=%s eslabón falló: %s", task, msg)
+            log_call(
+                session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
+                ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
+                max_tokens=fit["max_tokens"], ok=False, error=f"{type(exc).__name__}: {exc}",
+            )
+            if on_profile_error is not None:
+                try:
+                    on_profile_error(profile, exc)
+                except Exception:  # noqa: BLE001
+                    pass
+            continue
+    raise _ai_error(
+        f"Toda la cadena '{task}' falló. Último error: {errors[-1] if errors else 'sin eslabones'}"
+        + (f" (intentos: {len(errors)})" if len(errors) > 1 else "")
+    )
+
+
+def _needs_pipeline(profiles: list[Any], system: str, user: str, *, think: bool, cap: int) -> bool:
+    for profile in profiles[:1]:
+        cfg = build_provider_cfg(profile, think=think, max_tokens=min(cap, int(profile.max_tokens or 2048)))
+        window = profile_window_tokens(profile, cfg)
+        if window <= 0:
+            return False
+        prompt = estimate_tokens(system) + estimate_tokens(user)
+        budget = max(64, window - 64) - max(256, int(window * 0.40))
+        return prompt > budget
+    return False
+
+
+def _run_text_pipeline(
+    profiles: list[Any], task: str, *, system: str, parts: list[str], part_header: str | None,
+    temperature: float, think: bool, session: Any, on_progress: Any, should_stop: Any,
+    reduce_group: int = 4, part_max_tokens: int = 700, reduce_max_tokens: int = 1200,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
+    """Map-reduce de texto para contextos que no caben en la ventana del modelo."""
+    total_parts = len(parts)
+    partials: list[str] = []
+    warnings: list[str] = []
+    failed = 0
+    calls = 0
+    header_tpl = part_header or "Parte {i}/{n} del contexto."
+
+    def emit(done: int, total: int, phase: str) -> None:
+        for cb in (progress_cb, on_progress):
+            if cb is not None:
+                try:
+                    cb(done, total, phase)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    for idx, part in enumerate(parts, start=1):
+        if should_stop is not None and should_stop():
+            raise _ai_error("Trabajo de IA cancelado.")
+        header = header_tpl.format(i=idx, n=total_parts, total=total_parts, parte_num=idx, parte_total=total_parts)
+        user_text = f"{header}\n\n{part}"
+        try:
+            res = _call_chain_once(
+                profiles, task, system, user_text, temperature=temperature, think=think,
+                mode="text", validators=None, session=session, max_tokens_cap=part_max_tokens,
+            )
+            partials.append(str(res["text"]))
+            calls += 1
+        except Exception as exc:  # noqa: BLE001 - una parte fallida no para el pipeline
+            failed += 1
+            warnings.append(f"Parte {idx}/{total_parts} falló: {exc}")
+        emit(idx, total_parts, "partes")
+
+    if not partials:
+        raise _ai_error("Ninguna parte del contexto se pudo analizar: " + (warnings[-1] if warnings else "sin detalle"))
+
+    reduce_system = (
+        system.rstrip() + "\n\nRecibirás respuestas parciales de varias partes del mismo contexto. "
+        "Fusiónalas en UNA respuesta final coherente y completa, sin mencionar las partes ni repetir."
+    )
+    group = max(2, int(reduce_group))
+    level = 0
+    while len(partials) > 1:
+        level += 1
+        merged: list[str] = []
+        for start in range(0, len(partials), group):
+            chunk = partials[start:start + group]
+            if should_stop is not None and should_stop():
+                raise _ai_error("Trabajo de IA cancelado.")
+            user_text = "PARCIALES:\n\n" + "\n\n---\n\n".join(chunk)
+            try:
+                res = _call_chain_once(
+                    profiles, task, reduce_system, user_text, temperature=temperature, think=think,
+                    mode="text", validators=None, session=session, max_tokens_cap=reduce_max_tokens,
+                )
+                merged.append(str(res["text"]))
+                calls += 1
+            except Exception as exc:  # noqa: BLE001 - fusión local de emergencia
+                warnings.append(f"Fusión nivel {level} falló ({exc}); se concatenan {len(chunk)} parciales")
+                merged.append("\n\n".join(chunk))
+            emit(min(len(partials), start + group), len(partials), "fusión")
+        partials = merged
+    return {
+        "text": partials[0],
+        "pipeline": {"used": True, "parts": total_parts, "failed": failed, "calls": calls, "warnings": warnings},
+        "clipped": False, "notice": "",
+    }
+
+
+def execute_task(
+    task: str,
+    system: str,
+    user: str,
+    *,
+    session: Any = None,
+    validators: dict[str, type] | None = None,
+    mode: str = "json",
+    think: bool | None = None,
+    parts: list[str] | None = None,
+    part_header: str | None = None,
+    temperature: float | None = None,
+    on_progress: Any = None,
+    progress_cb: Any = None,
+    should_stop: Any = None,
+    max_tokens_cap: int | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Ejecuta una tarea IA usando la configuración de la BD.
+
+    Devuelve {provider, profile_id, provider_kind, model, clipped, notice,
+    prompt_tokens_est, max_tokens, window, validated|text, pipeline?}.
+    """
+    from app.db import get_sqlite_session
+
+    if mode == "json" and (validators is None or task not in validators):
+        raise _ai_error(f"Sin esquema de validación para la tarea: {task}")
+    own_session = session is None
+    session = session or get_sqlite_session()
+    owner = f"pid-{os.getpid()}-t{threading.get_ident()}"
+    try:
+        tcfg = task_config(session, task)
+        profiles = tcfg["profiles"]
+        if not profiles:
+            raise _ai_error("No hay perfiles de IA configurados (Admin → IA / APIs).")
+        temperature = float(tcfg["temperature"] if temperature is None else temperature)
+        think_flag = bool(tcfg["think"] if think is None else think)
+        with llm_lock(session, owner, task):
+            if mode == "text" and parts and len(parts) > 1 and _needs_pipeline(
+                profiles, system, user, think=think_flag,
+                cap=min(int(profiles[0].max_tokens or 2048), int(max_tokens_cap or 2048)),
+            ):
+                pipe = _run_text_pipeline(
+                    profiles, task, system=system, parts=parts, part_header=part_header,
+                    temperature=temperature, think=think_flag, session=session,
+                    on_progress=on_progress, progress_cb=progress_cb, should_stop=should_stop,
+                )
+                first = profiles[0]
+                return {
+                    "provider": first.name, "profile_id": first.id, "provider_kind": first.provider,
+                    "model": first.model, "text": pipe["text"], "clipped": False, "notice": "",
+                    "prompt_tokens_est": 0, "max_tokens": 0, "window": profile_window_tokens(first),
+                    "pipeline": pipe["pipeline"],
+                }
+            result = _call_chain_once(
+                profiles, task, system, user, temperature=temperature, think=think_flag,
+                mode=mode, validators=validators, session=session, max_tokens_cap=max_tokens_cap,
+            )
+            result.setdefault("pipeline", {"used": False})
+            return result
+    finally:
+        if own_session:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+# --------------------------------------------------------------------------- utilidades GUI
+
+
+def probe_profile(profile: Any) -> dict[str, Any]:
+    cfg = build_provider_cfg(profile, think=False, max_tokens=16)
+    cfg["context_tokens"] = 0
+    return probe_provider(cfg)
+
+
+def list_models_for_profile(profile: Any) -> dict[str, Any]:
+    cfg = build_provider_cfg(profile, think=False)
+    return list_provider_models(cfg)
+
+
+def detect_context_for_profile(profile: Any) -> int:
+    cfg = build_provider_cfg(profile, think=False)
+    cfg["context_tokens"] = 0
+    return detect_provider_context(cfg, timeout=4.0)

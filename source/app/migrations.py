@@ -16,6 +16,7 @@ aplica sobre la BD configurada (SQLITE_PATH o data/siem.db).
 Historial:
   1. Campaign: rule_id, rule_name, selector, dedupe_key (+ índice único), created_at
   2. Campaign: triage_priority, triage_one_liner, triaged_at; tabla aiquery
+  3. Tablas llm_profile, llm_task, llm_job, llm_lock, llm_call_log (config IA en BD)
 """
 from __future__ import annotations
 
@@ -78,10 +79,81 @@ def _m002_ai_tasks(conn: Any) -> None:
     conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_aiquery_user_id ON aiquery (user_id)")
 
 
+def _m003_llm_config(conn: Any) -> None:
+    """Fase IA avanzada: perfiles IA (clave cifrada), tareas, jobs, cerrojo y telemetría."""
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS llm_profile ("
+        "id INTEGER PRIMARY KEY, "
+        "name VARCHAR NOT NULL, "
+        "provider VARCHAR NOT NULL DEFAULT 'custom', "
+        "api_url VARCHAR NOT NULL DEFAULT '', "
+        "api_key_encrypted VARCHAR NOT NULL DEFAULT '', "
+        "api_key_env VARCHAR NOT NULL DEFAULT '', "
+        "model VARCHAR NOT NULL DEFAULT '', "
+        "max_tokens INTEGER NOT NULL DEFAULT 2048, "
+        "context_tokens INTEGER NOT NULL DEFAULT 0, "
+        "timeout INTEGER NOT NULL DEFAULT 120, "
+        "is_default BOOLEAN NOT NULL DEFAULT 0, "
+        "created_at DATETIME NOT NULL, "
+        "updated_at DATETIME NOT NULL)"
+    )
+    conn.exec_driver_sql("CREATE UNIQUE INDEX IF NOT EXISTS ix_llm_profile_name ON llm_profile (name)")
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS llm_task ("
+        "task VARCHAR PRIMARY KEY, "
+        "chain_json VARCHAR NOT NULL DEFAULT '[]', "
+        "temperature FLOAT NOT NULL DEFAULT 0.2, "
+        "think BOOLEAN NOT NULL DEFAULT 0, "
+        "updated_at DATETIME)"
+    )
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS llm_job ("
+        "id INTEGER PRIMARY KEY, "
+        "kind VARCHAR NOT NULL, "
+        "status VARCHAR NOT NULL DEFAULT 'queued', "
+        "phase VARCHAR NOT NULL DEFAULT '', "
+        "progress INTEGER NOT NULL DEFAULT 0, "
+        "parts_total INTEGER NOT NULL DEFAULT 0, "
+        "parts_done INTEGER NOT NULL DEFAULT 0, "
+        "target VARCHAR NOT NULL DEFAULT '', "
+        "params_json VARCHAR NOT NULL DEFAULT '{}', "
+        "result_json VARCHAR NOT NULL DEFAULT '', "
+        "error VARCHAR, "
+        "requested_by INTEGER, "
+        "requested_username VARCHAR NOT NULL DEFAULT '', "
+        "created_at DATETIME NOT NULL, "
+        "started_at DATETIME, "
+        "finished_at DATETIME)"
+    )
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS llm_lock ("
+        "id INTEGER PRIMARY KEY, "
+        "owner VARCHAR NOT NULL DEFAULT '', "
+        "task_name VARCHAR NOT NULL DEFAULT '', "
+        "started_at DATETIME, "
+        "expires_at FLOAT NOT NULL DEFAULT 0)"
+    )
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS llm_call_log ("
+        "id INTEGER PRIMARY KEY, "
+        "task VARCHAR NOT NULL DEFAULT '', "
+        "profile VARCHAR NOT NULL DEFAULT '', "
+        "provider VARCHAR NOT NULL DEFAULT '', "
+        "model VARCHAR NOT NULL DEFAULT '', "
+        "ms INTEGER NOT NULL DEFAULT 0, "
+        "prompt_tokens_est INTEGER NOT NULL DEFAULT 0, "
+        "max_tokens INTEGER NOT NULL DEFAULT 0, "
+        "ok BOOLEAN NOT NULL DEFAULT 0, "
+        "error VARCHAR, "
+        "created_at DATETIME NOT NULL)"
+    )
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
     (2, _m002_ai_tasks),
+    (3, _m003_llm_config),
 ]
 
 

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.migrations import ensure_schema
-from app.routers import ai_api, events_api, views
+from app.routers import ai_admin, ai_api, events_api, views
 from app.templating import STATIC_DIR, render
 from config_loader import load_env
 
@@ -91,6 +91,7 @@ def create_app(*, secret_key: str | None = None, init_database: bool = True) -> 
     app = FastAPI(title="SIEM-LXC", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(views.router)
+    app.include_router(ai_admin.router)
     app.include_router(events_api.router, prefix="/api")
     app.include_router(ai_api.router, prefix="/api")
 

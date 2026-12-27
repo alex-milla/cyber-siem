@@ -12,7 +12,7 @@ from ai import router as ai_router
 from ai.router import AiError
 from ai.schemas import CampaignAnalysis
 from app.models import AiAnalysis, Campaign
-from tests.web_fakes import build_web_env
+from tests.web_fakes import build_web_env, wait_job
 
 PAYLOAD = {
     "verdict": "brute_force",
@@ -94,7 +94,15 @@ def test_botones_ia_solo_para_admin_y_analyst(env):
     assert 'action="/campaigns/' not in r.text and "btn-disabled" in r.text
 
 
-def test_post_analyze_ok_redirige_y_muestra_analisis(env, monkeypatch):
+def _job_from_location(loc: str) -> int:
+    import re as _re
+
+    m = _re.search(r"[?&]job=(\d+)", loc)
+    assert m, loc
+    return int(m.group(1))
+
+
+def test_post_analyze_ok_encola_job_y_muestra_analisis(env, monkeypatch):
     cid = _add_campaign(env)
     calls: list = []
     monkeypatch.setattr(ai_router, "analyze_campaign", _fake_analyze_ok(env, calls))
@@ -102,18 +110,34 @@ def test_post_analyze_ok_redirige_y_muestra_analisis(env, monkeypatch):
     r = env.client.post(f"/campaigns/{cid}/analyze")
     assert r.status_code == 303
     loc = r.headers["location"]
-    assert loc.startswith(f"/campaigns/{cid}?") and "ok=analyzed" in loc
+    assert loc.startswith(f"/campaigns/{cid}?") and "ok=queued" in loc
+    job_id = _job_from_location(loc)
+
+    # El detalle con ?job=<id> pinta el panel de progreso (el JS hace polling)
+    r = env.client.get(loc)
+    assert r.status_code == 200
+    assert 'id="ai-job"' in r.text and f'data-url="/api/ai/jobs/{job_id}"' in r.text
+    assert "/static/ai_job.js" in r.text
+
+    job = wait_job(env.client, job_id)
+    assert job["status"] == "done" and job["kind"] == "analyze_campaign" and job["progress"] == 100
+    assert job["result"]["campaign_id"] == cid and job["result"]["verdict"] == "brute_force"
     assert calls == [cid]
 
-    r = env.client.get(f"/campaigns/{cid}?ok=analyzed")
+    r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
-    assert "Análisis con IA completado" in r.text
     assert "fake-local" in r.text and "modelo-ia-1" in r.text
     assert "brute_force" in r.text and "91%" in r.text and "T1110" in r.text
     assert "<h4>Resumen</h4>" in r.text and "<strong>Fuerza bruta</strong>" in r.text
     assert "Re-analizar con IA" in r.text
     with Session(env.engine) as s:
         assert s.get(Campaign, cid).status == "analyzed"
+
+    # El trabajo es visible para su dueño/admin, no para otro usuario
+    env.login("client")
+    assert env.client.get(f"/api/ai/jobs/{job_id}").status_code == 404
+    env.login("admin")
+    assert env.client.get(f"/api/ai/jobs/{job_id}").status_code == 200
 
 
 def test_post_analyze_errores_y_permisos(env, monkeypatch):
@@ -126,13 +150,19 @@ def test_post_analyze_errores_y_permisos(env, monkeypatch):
     monkeypatch.setattr(ai_router, "analyze_campaign", failing)
     env.login("analyst")
     r = env.client.post(f"/campaigns/{cid}/analyze")
-    assert r.status_code == 502
-    assert "No se pudo analizar con IA" in r.text and "HTTP 500" in r.text
+    assert r.status_code == 303
+    job_id = _job_from_location(r.headers["location"])
+    job = wait_job(env.client, job_id)
+    assert job["status"] == "failed" and "HTTP 500" in (job["error"] or "") and "cadena" in (job["error"] or "")
+    assert job["result"] is None
     with Session(env.engine) as s:
         assert s.get(Campaign, cid).status == "new"
         assert s.exec(select(AiAnalysis).where(AiAnalysis.campaign_id == cid)).first() is None
+    # El detalle con el job fallido sigue pintando el panel (el JS mostrará el error)
+    r = env.client.get(f"/campaigns/{cid}?job={job_id}")
+    assert r.status_code == 200 and f'data-url="/api/ai/jobs/{job_id}"' in r.text
 
-    # Sin ClickHouse: 503 controlado
+    # Sin ClickHouse: 503 controlado al encolar
     env.ch_available = False
     r = env.client.post(f"/campaigns/{cid}/analyze")
     assert r.status_code == 503 and "ClickHouse no disponible: no se puede analizar la campaña con IA" in r.text
@@ -150,7 +180,7 @@ def test_post_analyze_errores_y_permisos(env, monkeypatch):
 # --------------------------------------------------------------------------- API JSON
 
 
-def test_api_ai_analyze_ok_y_errores(env, monkeypatch):
+def test_api_ai_analyze_encola_job_y_errores(env, monkeypatch):
     cid = _add_campaign(env)
     other = _add_campaign(env, cid="cmp-20261227-cli9", zone="zone-cli")
 
@@ -171,20 +201,24 @@ def test_api_ai_analyze_ok_y_errores(env, monkeypatch):
     calls: list = []
     monkeypatch.setattr(ai_router, "analyze_campaign", _fake_analyze_ok(env, calls))
     r = env.client.post(f"/api/ai/campaigns/{cid}/analyze")
-    assert r.status_code == 200
+    assert r.status_code == 202
     data = r.json()
-    assert calls == [cid]
-    assert data["campaign_id"] == cid and data["provider"] == "fake-local" and data["model"] == "modelo-ia-1"
-    assert data["verdict"] == "brute_force" and data["confidence"] == 0.91
-    assert data["analysis"]["verdict"] == "brute_force" and data["analysis"]["mitre_attack"] == ["T1110"]
-    assert data["created_at"].endswith("Z")
+    assert data["job_id"] == data["id"] and data["status"] in ("queued", "running", "done")
+    assert data["poll_url"] == f"/api/ai/jobs/{data['job_id']}"
+    job = wait_job(env.client, data["job_id"])
+    assert job["status"] == "done" and calls == [cid]
+    res = job["result"]
+    assert res["campaign_id"] == cid and res["provider"] == "fake-local" and res["model"] == "modelo-ia-1"
+    assert res["verdict"] == "brute_force" and res["confidence"] == 0.91 and res["created_at"].endswith("Z")
 
     def failing(campaign_id, **kwargs):
         raise AiError("proveedores caídos")
 
     monkeypatch.setattr(ai_router, "analyze_campaign", failing)
     r = env.client.post(f"/api/ai/campaigns/{cid}/analyze")
-    assert r.status_code == 502 and "proveedores caídos" in r.json()["detail"]
+    assert r.status_code == 202
+    job = wait_job(env.client, r.json()["job_id"])
+    assert job["status"] == "failed" and "proveedores caídos" in (job["error"] or "")
 
     env.ch_available = False
     r = env.client.post(f"/api/ai/campaigns/{cid}/analyze")

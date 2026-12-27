@@ -22,6 +22,23 @@ from tests.conftest import FakeResult
 PASSWORD = "password123"
 
 
+def wait_job(client: Any, job_id: int, timeout: float = 20.0) -> dict[str, Any]:
+    """Espera a que un trabajo IA termine y devuelve su JSON de estado."""
+    import json as _json
+    import time as _time
+
+    deadline = _time.monotonic() + timeout
+    data: dict[str, Any] | None = None
+    while _time.monotonic() < deadline:
+        resp = client.get(f"/api/ai/jobs/{job_id}")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        if data["status"] in ("done", "failed", "cancelled"):
+            return data
+        _time.sleep(0.05)
+    raise AssertionError(f"El trabajo IA {job_id} no terminó a tiempo: {data}")
+
+
 def kpis(html: str) -> dict[str, str]:
     """Extrae las tarjetas KPI del dashboard: etiqueta -> valor."""
     import re as _re
@@ -190,6 +207,9 @@ def build_web_env(tmp_path, monkeypatch) -> WebEnv:
     monkeypatch.setenv("SIEM_UPDATER_BASE_DIR", str(tmp_path / "updater-base"))
     monkeypatch.setenv("SIEM_REPORTS_OUT", str(tmp_path / "reports-out"))
     monkeypatch.setenv("SIEM_REPORTS_AI", "0")  # informes sin resumen IA salvo test explícito
+    # Los trabajos IA en segundo plano abren su propio cliente ClickHouse: que falle rápido en tests
+    monkeypatch.setenv("CH_HOST", "127.0.0.1")
+    monkeypatch.setenv("CH_PORT", "1")
     (tmp_path / "updater-base").mkdir(parents=True, exist_ok=True)
     engine = get_engine(tmp_path / "web-test.db")
     init_db(engine)

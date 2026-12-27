@@ -12,7 +12,7 @@ from ai import router as ai_router
 from ai.router import AiError
 from app.models import AiQuery, Campaign
 from reports import weekly
-from tests.web_fakes import build_web_env
+from tests.web_fakes import build_web_env, wait_job
 
 SOURCE_DIR = None  # noqa: F841
 
@@ -25,7 +25,7 @@ def env(tmp_path, monkeypatch):
 def _fake_ask_ok(env, calls: list | None = None, answer: str = "## Respuesta\nEl dominio **alexmilla.net** lidera con 1000 peticiones."):
     counter = {"n": 0}
 
-    def fake(question, *, user, session, ch, zone_ids=None, config=None, days=7):
+    def fake(question, *, user, session, ch, zone_ids=None, config=None, days=7, on_progress=None, should_stop=None):
         if not str(question or "").strip():
             raise ai_router.QuestionError("Escribe una pregunta.")
         if len(str(question).strip()) > ai_router.MAX_QUESTION_LENGTH:
@@ -73,23 +73,39 @@ def test_consultas_pagina_y_navegacion_por_rol(env):
         assert "Todavía no has hecho consultas" in r.text
 
 
-def test_consultas_post_ok_redirige_y_muestra_historial(env, monkeypatch):
+def _job_from_location(loc: str) -> int:
+    m = re.search(r"[?&]job=(\d+)", loc)
+    assert m, loc
+    return int(m.group(1))
+
+
+def test_consultas_post_ok_encola_job_y_muestra_historial(env, monkeypatch):
     calls: list = []
     monkeypatch.setattr(ai_router, "ask_question", _fake_ask_ok(env, calls))
     env.login("analyst")
     r = env.client.post("/consultas", data={"question": "  ¿Qué dominio tiene más tráfico?  "})
     assert r.status_code == 303
     loc = r.headers["location"]
-    assert loc.startswith("/consultas?") and "ok=answered" in loc
+    assert loc.startswith("/consultas?") and "ok=queued" in loc and "job=" in loc
+    job_id = _job_from_location(loc)
+
+    r = env.client.get(loc)
+    assert r.status_code == 200
+    assert "Consulta en cola" in r.text
+    assert 'id="ai-job"' in r.text and f'data-url="/api/ai/jobs/{job_id}"' in r.text
+    assert "/static/ai_job.js" in r.text
+
+    job = wait_job(env.client, job_id)
+    assert job["status"] == "done" and job["kind"] == "ask"
+    assert job["result"]["question"] == "¿Qué dominio tiene más tráfico?"
     assert len(calls) == 1
     assert calls[0]["question"] == "¿Qué dominio tiene más tráfico?"
     assert calls[0]["username"] == "analyst"
     assert set(calls[0]["zone_ids"]) == {env.zones["net"], env.zones["aie"]}  # solo su tenant
     assert calls[0]["days"] == 7
 
-    r = env.client.get(loc)
+    r = env.client.get("/consultas")
     assert r.status_code == 200
-    assert "Consulta respondida" in r.text
     assert "¿Qué dominio tiene más tráfico?" in r.text
     assert "<h4>Respuesta</h4>" in r.text
     assert "<strong>alexmilla.net</strong>" in r.text  # Markdown seguro
@@ -106,6 +122,8 @@ def test_consultas_post_ok_redirige_y_muestra_historial(env, monkeypatch):
     monkeypatch.setattr(ai_router, "ask_question", _fake_ask_ok(env, calls, answer="Solo **client.example**."))
     r = env.client.post("/consultas", data={"question": "¿Y mi dominio?"})
     assert r.status_code == 303
+    job_id = _job_from_location(r.headers["location"])
+    assert wait_job(env.client, job_id)["status"] == "done"
     assert calls[0]["zone_ids"] == [env.zones["cli"]]
     assert "Solo <strong>client.example</strong>." in env.client.get("/consultas").text
 
@@ -124,7 +142,7 @@ def test_consultas_validaciones_errores_y_permisos(env, monkeypatch):
     assert r.status_code == 400 and "Escribe una pregunta" in r.text
     r = env.client.post("/consultas", data={"question": "x" * (ai_router.MAX_QUESTION_LENGTH + 1)})
     assert r.status_code == 400 and "demasiado larga" in r.text
-    assert called["n"] == 0  # no se llama a la IA si la pregunta no es válida
+    assert called["n"] == 0  # no se encola nada si la pregunta no es válida
 
     env.ch_available = False
     r = env.client.post("/consultas", data={"question": "¿algo?"})
@@ -132,18 +150,25 @@ def test_consultas_validaciones_errores_y_permisos(env, monkeypatch):
     assert called["n"] == 0
     env.ch_available = True
 
+    # La cadena IA caída se refleja en el job (no en el POST)
     r = env.client.post("/consultas", data={"question": "¿algo?"})
-    assert r.status_code == 502 and "No se pudo responder la consulta" in r.text and "HTTP 500" in r.text
+    assert r.status_code == 303
+    job_id = _job_from_location(r.headers["location"])
+    job = wait_job(env.client, job_id)
+    assert job["status"] == "failed"
     assert called["n"] == 1
-    assert 'name="question"' in r.text and "¿algo?" in r.text  # se conserva la pregunta en el formulario
+    assert "HTTP 500" in (job["error"] or "") and "cadena" in (job["error"] or "")
     with Session(env.engine) as s:
         assert s.exec(select(AiQuery)).all() == []
+    # El panel sigue en la página con el job fallido (el JS mostrará el error)
+    r = env.client.get(f"/consultas?job={job_id}")
+    assert r.status_code == 200 and f'data-url="/api/ai/jobs/{job_id}"' in r.text
 
 
 # --------------------------------------------------------------------------- /api/ai/ask
 
 
-def test_api_ai_ask_ok_validaciones_y_roles(env, monkeypatch):
+def test_api_ai_ask_encola_job_validaciones_y_roles(env, monkeypatch):
     calls: list = []
     r = env.client.post("/api/ai/ask", json={"question": "¿algo?"})
     assert r.status_code == 401 and "detail" in r.json()
@@ -151,11 +176,15 @@ def test_api_ai_ask_ok_validaciones_y_roles(env, monkeypatch):
     monkeypatch.setattr(ai_router, "ask_question", _fake_ask_ok(env, calls))
     env.login("client")
     r = env.client.post("/api/ai/ask", json={"question": "¿Qué pasa en mi dominio?"})
-    assert r.status_code == 200
+    assert r.status_code == 202
     data = r.json()
-    assert data["question"] == "¿Qué pasa en mi dominio?" and "alexmilla.net" in data["answer"]
-    assert data["provider"] == "fake-local" and data["model"] == "modelo-chat-1"
-    assert data["id"] and data["created_at"].endswith("Z")
+    assert data["kind"] == "ask" and data["poll_url"] == f"/api/ai/jobs/{data['job_id']}"
+    job = wait_job(env.client, data["job_id"])
+    assert job["status"] == "done"
+    res = job["result"]
+    assert res["question"] == "¿Qué pasa en mi dominio?" and "alexmilla.net" in res["answer"]
+    assert res["provider"] == "fake-local" and res["model"] == "modelo-chat-1"
+    assert res["query_id"] and res["created_at"].endswith("Z")
     assert calls[-1]["zone_ids"] == [env.zones["cli"]] and calls[-1]["username"] == "client"
 
     r = env.client.post("/api/ai/ask", json={"question": "  "})
@@ -168,7 +197,9 @@ def test_api_ai_ask_ok_validaciones_y_roles(env, monkeypatch):
 
     monkeypatch.setattr(ai_router, "ask_question", failing)
     r = env.client.post("/api/ai/ask", json={"question": "¿algo?"})
-    assert r.status_code == 502 and "proveedores caídos" in r.json()["detail"]
+    assert r.status_code == 202
+    job = wait_job(env.client, r.json()["job_id"])
+    assert job["status"] == "failed" and "proveedores caídos" in (job["error"] or "")
 
     env.ch_available = False
     r = env.client.post("/api/ai/ask", json={"question": "¿algo?"})

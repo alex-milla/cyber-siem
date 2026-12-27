@@ -8,6 +8,16 @@
   </div>
 </div>
 
+{% if job %}
+<section class="card">
+  <div id="ai-job" class="ai-job" data-url="/api/ai/jobs/{{ job.id }}" data-reload-url="{{ reload_url }}">
+    <p><strong>Consulta IA #{{ job.id }}</strong> · <span id="ai-job-status">En cola…</span></p>
+    <div class="job-bar"><span id="ai-job-bar" class="job-fill" style="width: {{ job.progress }}%"></span></div>
+    <p id="ai-job-error" class="alert alert-error" hidden></p>
+  </div>
+</section>
+{% endif %}
+
 <section class="card">
   <h2>Nueva consulta</h2>
   <form method="post" action="/consultas" class="ask-form">
@@ -39,4 +49,7 @@
   <p class="empty">Todavía no has hecho consultas. Escribe una pregunta arriba y pulsa «Preguntar a la IA».</p>
   {% endfor %}
 </section>
+{% endblock %}
+{% block scripts %}
+<script src="/static/ai_job.js" defer></script>
 {% endblock %}

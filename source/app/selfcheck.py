@@ -96,6 +96,7 @@ def run_selfcheck(db_path: Path, *, ch_client: Any = None) -> dict[str, Any]:
                 ("GET /consultas", "/consultas"),
                 ("GET /iocs", "/iocs"),
                 ("GET /admin/users", "/admin/users"),
+                ("GET /admin/ai", "/admin/ai"),
                 ("GET /admin/system", "/admin/system"),
                 ("GET /admin/updates", "/admin/updates"),
             ]

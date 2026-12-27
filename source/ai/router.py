@@ -223,14 +223,24 @@ def run_task(
     validators: dict[str, type],
     *,
     config: dict[str, Any] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Ejecuta la cadena de la tarea con fallback. Valida el JSON con Pydantic.
 
-    Devuelve {"provider", "model", "validated": <objeto Pydantic>}. Si un
-    proveedor falla (red/HTTP), devuelve JSON inválido o no pasa la validación,
-    prueba el siguiente de la cadena. Los proveedores con `redact` reciben el
-    contexto saneado (IPs enmascaradas).
+    Devuelve {"provider", "model", "validated": <objeto Pydantic>}. Sin `config`
+    usa los perfiles/tareas de la BD (Admin → IA / APIs) con ajuste de ventana;
+    con `config` (dict YAML, tests) usa la cadena de proveedores del dict.
     """
+    if config is None:
+        from ai import registry
+
+        res = registry.execute_task(task, system, user, validators=validators, mode="json", **kwargs)
+        return {
+            "provider": res["provider"], "model": res["model"], "validated": res["validated"],
+            "profile_id": res.get("profile_id"), "provider_kind": res.get("provider_kind"),
+            "clipped": res.get("clipped", False), "notice": res.get("notice", ""),
+            "max_tokens": res.get("max_tokens"), "window": res.get("window"),
+        }
     chain, temperature, providers_cfg = _prepare_chain(task, config)
     schema = validators.get(task)
     if schema is None:
@@ -252,13 +262,33 @@ def run_text_task(
     *,
     config: dict[str, Any] | None = None,
     max_length: int = 12000,
+    parts: list[str] | None = None,
+    part_header: str | None = None,
+    on_progress: Any = None,
+    progress_cb: Any = None,
+    should_stop: Any = None,
+    max_tokens_cap: int | None = None,
 ) -> dict[str, Any]:
     """Ejecuta una tarea de texto libre (sin JSON forzado) con fallback.
 
-    Devuelve {"provider", "model", "text"}. Una respuesta vacía cuenta como
-    fallo del eslabón y se pasa al siguiente. Los proveedores con `redact`
-    reciben el contexto saneado.
+    Devuelve {"provider", "model", "text"} (+ `clipped`, `notice`, `pipeline`).
+    Sin `config` usa los perfiles de la BD; si el prompt no cabe en la ventana
+    del modelo y se pasan `parts`, hace map-reduce (pipeline) para que quepa.
     """
+    if config is None:
+        from ai import registry
+
+        res = registry.execute_task(
+            task, system, user, validators=None, mode="text", parts=parts, part_header=part_header,
+            on_progress=on_progress, progress_cb=progress_cb, should_stop=should_stop,
+            max_tokens_cap=max_tokens_cap,
+        )
+        return {
+            "provider": res["provider"], "model": res["model"], "text": str(res["text"])[:max_length],
+            "profile_id": res.get("profile_id"), "clipped": res.get("clipped", False),
+            "notice": res.get("notice", ""), "pipeline": res.get("pipeline", {"used": False}),
+            "max_tokens": res.get("max_tokens"), "window": res.get("window"),
+        }
     chain, temperature, providers_cfg = _prepare_chain(task, config)
 
     def transform(raw: str) -> dict[str, Any]:
@@ -608,6 +638,14 @@ def build_scope_snapshot(
     }
 
 
+def _snapshot_parts(snapshot: dict[str, Any]) -> list[str]:
+    """Divide el snapshot en bloques lógicos para el pipeline map-reduce (modelos pequeños)."""
+    base = {k: snapshot.get(k) for k in ("generado", "periodo", "ambito", "pregunta", "totales_periodo", "por_dominio")}
+    eventos = {k: snapshot.get(k) for k in ("top_ips", "top_asn", "top_paths", "top_user_agents", "acciones_waf", "paises")}
+    campanas = {k: snapshot.get(k) for k in ("campanas_recientes", "iocs")}
+    return [json.dumps(part, ensure_ascii=False) for part in (base, eventos, campanas)]
+
+
 def ask_question(
     question: str,
     *,
@@ -617,11 +655,14 @@ def ask_question(
     zone_ids: list[str] | None = None,
     config: dict[str, Any] | None = None,
     days: int = SNAPSHOT_DAYS,
+    on_progress: Any = None,
+    should_stop: Any = None,
 ) -> Any:
     """Responde una consulta ad-hoc en lenguaje natural sobre el ámbito del usuario.
 
     Valida la pregunta (`QuestionError`), construye el resumen acotado del
-    ámbito, llama a la tarea `consulta_adhoc` (texto libre) y guarda la
+    ámbito, llama a la tarea `consulta_adhoc` (texto libre; con pipeline
+    map-reduce si el resumen no cabe en la ventana del modelo) y guarda la
     pregunta/respuesta en `AiQuery` (historial del usuario).
     """
     from app.models import AiQuery
@@ -633,11 +674,17 @@ def ask_question(
         raise
     except Exception as exc:  # noqa: BLE001
         raise AiError(f"No se pudo construir el resumen de datos: {type(exc).__name__}: {exc}") from exc
+    snapshot["pregunta"] = text
+    part_header = f"PREGUNTA DEL OPERADOR: {text}\n\nDATOS DEL SIEM (parte {{i}}/{{n}} del resumen JSON):"
     result = run_text_task(
         ASK_TASK,
         ASK_SYSTEM_PROMPT,
         json.dumps(snapshot, ensure_ascii=False),
         config=config,
+        parts=_snapshot_parts(snapshot),
+        part_header=part_header,
+        on_progress=on_progress,
+        should_stop=should_stop,
     )
     query = AiQuery(
         user_id=int(user.id) if getattr(user, "id", None) is not None else 0,

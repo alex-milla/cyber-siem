@@ -55,6 +55,13 @@
 
   <section class="card">
     <h2>Análisis IA</h2>
+    {% if job %}
+    <div id="ai-job" class="ai-job" data-url="/api/ai/jobs/{{ job.id }}" data-reload-url="{{ reload_url }}">
+      <p><strong>Trabajo IA #{{ job.id }}</strong> · <span id="ai-job-status">En cola…</span></p>
+      <div class="job-bar"><span id="ai-job-bar" class="job-fill" style="width: {{ job.progress }}%"></span></div>
+      <p id="ai-job-error" class="alert alert-error" hidden></p>
+    </div>
+    {% endif %}
     {% if analysis and payload %}
     <p class="muted small">Proveedor <strong>{{ analysis.provider }}</strong> · modelo <code>{{ analysis.model }}</code> · {{ analysis.created_at|dt }}</p>
     <dl class="kv">
@@ -145,4 +152,7 @@
   <p class="muted">Sin contexto disponible.</p>
   {% endif %}
 </section>
+{% endblock %}
+{% block scripts %}
+<script src="/static/ai_job.js" defer></script>
 {% endblock %}
