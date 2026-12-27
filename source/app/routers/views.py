@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse
 from sqlmodel import Session, func, select
 
 from app import queries, sysinfo, updater
@@ -32,6 +32,7 @@ from app.scope import Scope, resolve_scope
 from app.templating import IOC_SOURCES, IOC_TYPES, render
 from app.timeutils import iso_z, utcnow
 from app.version import current_version, is_newer, normalize_version
+from reports import weekly as weekly_reports
 
 logger = logging.getLogger("siem.web")
 
@@ -769,6 +770,168 @@ def users_delete(
     session.delete(target)
     session.commit()
     return RedirectResponse("/admin/users?ok=deleted", status_code=303)
+
+
+# --------------------------------------------------------------------------- informes (semanal MD/HTML/PDF)
+
+REPORT_OK_MESSAGES = {
+    "generated": "Informe generado correctamente.",
+}
+REPORT_MEDIA_TYPES = {
+    "md": "text/markdown; charset=utf-8",
+    "html": "text/html; charset=utf-8",
+    "pdf": "application/pdf",
+}
+
+
+def _reports_scope(session: Session, user: User, tenant: str | None, zone: str | None) -> tuple[Scope, str, str]:
+    """(scope, scope_key, etiqueta) para los informes del ámbito actual.
+
+    Admin sin filtros ve el informe global (sin sufijo); el resto (analyst,
+    client o admin con tenant/dominio seleccionado) usa un sufijo hash de sus
+    zonas para que los ficheros no se mezclen entre ámbitos.
+    """
+    scope = _scope(session, user, tenant, zone)
+    unfiltered_admin = user.role == "admin" and scope.selected_tenant is None and scope.selected_zone is None
+    if unfiltered_admin:
+        return scope, "", "todos los dominios"
+    key = weekly_reports.scope_key_for_zones(scope.zone_ids)
+    if scope.selected_zone is not None:
+        label = f"dominio {scope.selected_zone.domain}"
+    elif scope.selected_tenant is not None:
+        label = f"tenant {scope.selected_tenant.name}"
+    elif user.role != "admin" and len(scope.tenants) == 1:
+        label = f"tenant {scope.tenants[0].name}"
+    else:
+        label = f"ámbito restringido ({len(scope.zone_ids)} dominios)"
+    return scope, key, label
+
+
+def _reports_page(
+    request: Request,
+    session: Session,
+    user: User,
+    scope: Scope,
+    scope_key: str,
+    scope_label: str,
+    *,
+    error: str | None = None,
+    ok: str = "",
+    form_start: str = "",
+    form_end: str = "",
+    status_code: int = 200,
+):
+    default_start, default_end = weekly_reports.default_week()
+    reports = weekly_reports.list_reports(weekly_reports.default_out_dir(), scope_key)
+    return render(
+        request,
+        "reports.html",
+        {
+            "user": user,
+            "scope": scope,
+            "message": REPORT_OK_MESSAGES.get(ok),
+            "error": error,
+            "form_start": form_start or default_start.isoformat(),
+            "form_end": form_end or default_end.isoformat(),
+            "reports": reports,
+            "scope_key": scope_key,
+            "scope_label": scope_label,
+            "max_range_days": weekly_reports.MAX_RANGE_DAYS,
+        },
+        status_code=status_code,
+    )
+
+
+@router.get("/reports")
+def reports_page(
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    ok: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    scope, key, label = _reports_scope(session, user, tenant, zone)
+    return _reports_page(request, session, user, scope, key, label, ok=ok)
+
+
+@router.post("/reports/generate")
+def reports_generate(
+    request: Request,
+    start: str = Form(""),
+    end: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    scope, key, label = _reports_scope(session, user, tenant, zone)
+    default_start, default_end = weekly_reports.default_week()
+    start_raw, end_raw = (start or "").strip(), (end or "").strip()
+    week_start, err_start = _parse_date(start_raw, default_start)
+    week_end, err_end = _parse_date(end_raw, default_end)
+    errors = [e for e in (err_start, err_end) if e]
+    if not errors:
+        if week_start > week_end:
+            errors.append("La fecha de inicio no puede ser posterior a la de fin.")
+        elif (week_end - week_start).days + 1 > weekly_reports.MAX_RANGE_DAYS:
+            errors.append(f"El rango máximo de un informe es de {weekly_reports.MAX_RANGE_DAYS} días.")
+
+    def _fail(message: str, status_code: int):
+        return _reports_page(
+            request, session, user, scope, key, label,
+            error=message, form_start=start_raw, form_end=end_raw, status_code=status_code,
+        )
+
+    if errors:
+        return _fail(" ".join(errors), 400)
+    if ch is None:
+        return _fail("ClickHouse no disponible: no se puede generar el informe.", 503)
+    if not scope.zone_ids:
+        return _fail("No hay dominios visibles en tu ámbito para generar el informe.", 400)
+    try:
+        weekly_reports.generate_weekly_report(
+            week_start,
+            week_end,
+            zone_ids=scope.zone_ids,
+            scope_key=key,
+            scope_label=label,
+            session=session,
+            ch=ch,
+        )
+    except weekly_reports.ReportError as exc:
+        logger.warning("reports_generate: %s", exc)
+        return _fail(f"No se ha podido generar el informe: {exc}", 502)
+    except Exception:  # noqa: BLE001
+        logger.exception("reports_generate: error inesperado")
+        return _fail("No se ha podido generar el informe (error inesperado).", 500)
+    return RedirectResponse("/reports" + scope.qs(ok="generated"), status_code=303)
+
+
+@router.get("/reports/files/{filename}")
+def reports_download(
+    filename: str,
+    tenant: str = "",
+    zone: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    out_dir = weekly_reports.default_out_dir()
+    path, file_scope = weekly_reports.resolve_report_file(filename, out_dir)
+    if path is None:
+        raise HTTPException(status_code=404, detail="Informe no encontrado")
+    if user.role != "admin":
+        # Los no-admin solo descargan informes de su ámbito (mismo scope_key)
+        _scope_obj, expected_key, _label = _reports_scope(session, user, tenant or None, zone or None)
+        if file_scope != expected_key:
+            raise HTTPException(status_code=404, detail="Informe no encontrado")
+    ext = filename.rsplit(".", 1)[-1].lower()
+    return FileResponse(
+        path,
+        filename=filename,
+        media_type=REPORT_MEDIA_TYPES.get(ext, "application/octet-stream"),
+    )
 
 
 # --------------------------------------------------------------------------- sistema (admin)

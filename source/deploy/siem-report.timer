@@ -1,0 +1,11 @@
+[Unit]
+Description=Informe semanal SIEM-LXC (lunes 06:30)
+
+[Timer]
+OnCalendar=Mon *-*-* 06:30:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=siem-report.service
+
+[Install]
+WantedBy=timers.target

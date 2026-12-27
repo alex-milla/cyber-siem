@@ -1,0 +1,47 @@
+# Informe semanal SIEM-LXC ({{ week_start }} a {{ week_end }})
+
+Generado el {{ generated_at }} · Ámbito: {{ scope_label }}
+
+## Resumen
+
+- **Peticiones:** {{ totals.requests }}
+- **Bloqueos:** {{ totals.blocked }}
+- **Eventos de firewall:** {{ totals.threats }}
+- **Campañas detectadas:** {{ totals.campaigns }} ({{ totals.confirmed }} confirmadas)
+
+## Resumen por dominio
+
+| Dominio | Tenant | Requests | Bloqueos | IPs únicas | Eventos firewall | Campañas | Confirmadas |
+|---|---|---|---|---|---|---|---|
+{% for z in zones %}| {{ z.domain }} | {{ z.tenant }} | {{ z.requests }} | {{ z.blocked }} | {{ z.unique_ips }} | {{ z.threats }} | {{ z.campaigns }} | {{ z.confirmed }} |
+{% endfor %}
+## Detalle por dominio
+
+{% for z in zones %}
+### {{ z.domain }}{% if z.tenant %} ({{ z.tenant }}){% endif %}
+
+- **Top IPs:** {% if z.top_ips %}{% for i in z.top_ips %}`{{ i.ip }}` ({{ i.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}—{% endif %}
+- **Top ASN:** {% if z.top_asns %}{% for a in z.top_asns %}{{ a.asn }}{% if a.name %} {{ a.name }}{% endif %} ({{ a.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}—{% endif %}
+- **Top paths:** {% if z.top_paths %}{% for p in z.top_paths %}`{{ p.path }}` ({{ p.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}—{% endif %}
+{% endfor %}
+## Campañas confirmadas
+
+{% for c in campaigns %}
+### {{ c.id }} ({{ c.zone }}) - severidad {{ c.severity or '—' }}
+
+- **Periodo:** {{ c.started_at.strftime('%Y-%m-%d %H:%M') }} → {% if c.ended_at %}{{ c.ended_at.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %} UTC
+- **Eventos:** {{ c.event_count }}{% if c.rule_name %} · Regla: {{ c.rule_name }}{% endif %}
+{% if c.analysis %}
+- **Análisis IA:** veredicto `{{ c.analysis.verdict }}`, confianza {{ '%.0f'|format((c.analysis.confidence or 0) * 100) }}%, riesgo FP {{ c.analysis.false_positive_risk or '—' }} ({{ c.analysis.provider }}/{{ c.analysis.model }})
+- **Frameworks similares:** {{ c.analysis.framework_matches | join(', ') if c.analysis.framework_matches else 'ninguno' }}
+- **MITRE ATT&CK:** {{ c.analysis.mitre_attack | join(', ') if c.analysis.mitre_attack else '—' }}
+
+{{ c.analysis.narrative_md or '_Sin narrativa._' }}
+{% if c.analysis.recommended_actions %}
+**Acciones recomendadas:**
+{% for a in c.analysis.recommended_actions %}- {{ a }}
+{% endfor %}{% endif %}{% else %}
+_Sin análisis IA._
+{% endif %}{% else %}
+No hay campañas confirmadas en el periodo.
+{% endfor %}

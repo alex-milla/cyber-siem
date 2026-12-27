@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Informe semanal SIEM-LXC ({{ week_start }} a {{ week_end }})</title>
+<style>
+  @page { size: A4; margin: 16mm 14mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "DejaVu Sans", Arial, Helvetica, sans-serif; color: #1b2430; font-size: 10.5pt; line-height: 1.45; margin: 0; }
+  h1 { font-size: 20pt; margin: 0 0 2mm; color: #0b1016; }
+  h2 { font-size: 13pt; margin: 7mm 0 2mm; padding-bottom: 1mm; border-bottom: 1.5px solid #0ea5e9; color: #0b1016; }
+  h3 { font-size: 11pt; margin: 4mm 0 1.5mm; color: #0b1016; }
+  .meta { color: #5b6b7c; font-size: 9pt; margin: 0 0 4mm; }
+  .mono { font-family: "DejaVu Sans Mono", Consolas, monospace; }
+  .muted { color: #5b6b7c; font-weight: normal; font-size: 9pt; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0 3mm; font-size: 9pt; }
+  th { text-align: left; background: #eef3f8; color: #243447; padding: 1.5mm 2mm; border-bottom: 1px solid #b8c6d5; }
+  td { padding: 1.4mm 2mm; border-bottom: 0.5px solid #dde5ed; vertical-align: top; }
+  td.num, th.num { text-align: right; white-space: nowrap; }
+  .cards { display: flex; gap: 3mm; flex-wrap: wrap; margin: 2mm 0 3mm; }
+  .card { flex: 1 1 30mm; border: 1px solid #c9d5e1; border-radius: 2mm; padding: 2mm 2.5mm; background: #f7fafc; }
+  .card .label { font-size: 8pt; text-transform: uppercase; letter-spacing: .04em; color: #5b6b7c; }
+  .card .value { font-size: 15pt; font-weight: bold; font-family: "DejaVu Sans Mono", Consolas, monospace; }
+  .badge { display: inline-block; padding: 0.3mm 2mm; border-radius: 3mm; font-size: 8.5pt; font-weight: bold; border: 1px solid #9fb3c8; background: #eef3f8; color: #243447; }
+  .sev-baja { color: #166534; border-color: #86efac; background: #f0fdf4; }
+  .sev-media { color: #92400e; border-color: #fcd34d; background: #fffbeb; }
+  .sev-alta { color: #9a3412; border-color: #fdba74; background: #fff7ed; }
+  .sev-critica { color: #991b1b; border-color: #fca5a5; background: #fef2f2; }
+  ul { margin: 1mm 0 2mm 5mm; padding: 0; }
+  li { margin: 0.4mm 0; }
+  .campaign { border: 1px solid #c9d5e1; border-radius: 2mm; padding: 3mm 3.5mm; margin: 0 0 4mm; page-break-inside: avoid; }
+  .campaign h3 { margin-top: 0; }
+  .narrative p { margin: 1.2mm 0; }
+  .narrative h3, .narrative h4, .narrative h5, .narrative h6 { font-size: 10pt; margin: 2mm 0 1mm; }
+  .narrative code { font-family: "DejaVu Sans Mono", Consolas, monospace; background: #eef3f8; padding: 0 0.8mm; border-radius: 1mm; font-size: 9pt; }
+  .empty { color: #5b6b7c; font-style: italic; }
+  footer { margin-top: 8mm; padding-top: 2mm; border-top: 0.5px solid #c9d5e1; color: #5b6b7c; font-size: 8pt; }
+</style>
+</head>
+<body>
+<h1>Informe semanal SIEM-LXC ({{ week_start }} a {{ week_end }})</h1>
+<p class="meta">Generado el {{ generated_at }} · Ámbito: {{ scope_label }}</p>
+
+<div class="cards">
+  <div class="card"><div class="label">Peticiones</div><div class="value">{{ totals.requests }}</div></div>
+  <div class="card"><div class="label">Bloqueos</div><div class="value">{{ totals.blocked }}</div></div>
+  <div class="card"><div class="label">Eventos firewall</div><div class="value">{{ totals.threats }}</div></div>
+  <div class="card"><div class="label">Campañas</div><div class="value">{{ totals.campaigns }}</div></div>
+  <div class="card"><div class="label">Confirmadas</div><div class="value">{{ totals.confirmed }}</div></div>
+</div>
+
+<h2>Resumen por dominio</h2>
+<table>
+  <thead>
+    <tr>
+      <th>Dominio</th><th>Tenant</th><th class="num">Requests</th><th class="num">Bloqueos</th>
+      <th class="num">IPs únicas</th><th class="num">Eventos firewall</th><th class="num">Campañas</th><th class="num">Confirmadas</th>
+    </tr>
+  </thead>
+  <tbody>
+  {% for z in zones %}
+    <tr>
+      <td>{{ z.domain }}</td><td>{{ z.tenant }}</td>
+      <td class="num">{{ z.requests }}</td><td class="num">{{ z.blocked }}</td>
+      <td class="num">{{ z.unique_ips }}</td><td class="num">{{ z.threats }}</td>
+      <td class="num">{{ z.campaigns }}</td><td class="num">{{ z.confirmed }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h2>Detalle por dominio</h2>
+{% for z in zones %}
+<h3>{{ z.domain }}{% if z.tenant %} <span class="muted">({{ z.tenant }})</span>{% endif %}</h3>
+<ul>
+  <li><strong>Top IPs:</strong>
+    {% if z.top_ips %}{% for i in z.top_ips %}<span class="mono">{{ i.ip }}</span> ({{ i.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="empty">—</span>{% endif %}
+  </li>
+  <li><strong>Top ASN:</strong>
+    {% if z.top_asns %}{% for a in z.top_asns %}{{ a.asn }}{% if a.name %} {{ a.name }}{% endif %} ({{ a.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="empty">—</span>{% endif %}
+  </li>
+  <li><strong>Top paths:</strong>
+    {% if z.top_paths %}{% for p in z.top_paths %}<span class="mono">{{ p.path }}</span> ({{ p.count }}){% if not loop.last %}, {% endif %}{% endfor %}{% else %}<span class="empty">—</span>{% endif %}
+  </li>
+</ul>
+{% endfor %}
+
+<h2>Campañas confirmadas</h2>
+{% for c in campaigns %}
+<div class="campaign">
+  <h3>{{ c.id }} <span class="muted">({{ c.zone }} · {{ c.tenant }})</span>
+    <span class="badge sev-{{ c.severity or 'media' }}">severidad {{ c.severity or '—' }}</span>
+  </h3>
+  <p class="meta">Periodo: <span class="mono">{{ c.started_at.strftime('%Y-%m-%d %H:%M') }}</span> → <span class="mono">{% if c.ended_at %}{{ c.ended_at.strftime('%Y-%m-%d %H:%M') }}{% else %}—{% endif %}</span> UTC ·
+    Eventos: {{ c.event_count }}{% if c.rule_name %} · Regla: {{ c.rule_name }}{% endif %}</p>
+  {% if c.analysis %}
+  <p>
+    <strong>Análisis IA:</strong> veredicto <span class="mono">{{ c.analysis.verdict }}</span>,
+    confianza {{ '%.0f'|format((c.analysis.confidence or 0) * 100) }}%,
+    riesgo FP {{ c.analysis.false_positive_risk or '—' }}
+    <span class="muted">({{ c.analysis.provider }}/{{ c.analysis.model }})</span>
+  </p>
+  <ul>
+    <li><strong>Frameworks similares:</strong> {{ c.analysis.framework_matches | join(', ') if c.analysis.framework_matches else 'ninguno' }}</li>
+    <li><strong>MITRE ATT&amp;CK:</strong> {{ c.analysis.mitre_attack | join(', ') if c.analysis.mitre_attack else '—' }}</li>
+  </ul>
+  <div class="narrative">{{ c.analysis.narrative_html }}</div>
+  {% if c.analysis.recommended_actions %}
+  <p><strong>Acciones recomendadas:</strong></p>
+  <ul>{% for a in c.analysis.recommended_actions %}<li>{{ a }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% else %}
+  <p class="empty">Sin análisis IA.</p>
+  {% endif %}
+</div>
+{% else %}
+<p class="empty">No hay campañas confirmadas en el periodo.</p>
+{% endfor %}
+
+<footer>SIEM-LXC · informe generado automáticamente a partir de siem.daily_stats, siem.events y la base SQLite (campañas y análisis IA).</footer>
+</body>
+</html>

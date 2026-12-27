@@ -1,0 +1,12 @@
+[Unit]
+Description=SIEM-LXC informe semanal (Markdown/HTML/PDF en reports/out)
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/venv/bin/python -m reports.weekly
+TimeoutStartSec=20min
+Nice=10

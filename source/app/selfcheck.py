@@ -34,6 +34,7 @@ def run_selfcheck(db_path: Path, *, ch_client: Any = None) -> dict[str, Any]:
     os.environ["APP_SECRET_KEY"] = os.environ.get("APP_SECRET_KEY") or "selfcheck-secret-key"
     os.environ["SIEM_ENV_FILE"] = str(tmp_dir / "no-such.env")
     os.environ["SIEM_SYSINFO_BASE_DIR"] = str(tmp_dir)
+    os.environ["SIEM_REPORTS_OUT"] = str(tmp_dir / "reports")
 
     # Importaciones tardías: dependen del entorno ya ajustado.
     from fastapi.testclient import TestClient
@@ -91,6 +92,7 @@ def run_selfcheck(db_path: Path, *, ch_client: Any = None) -> dict[str, Any]:
                 ("GET /", "/"),
                 ("GET /events", "/events"),
                 ("GET /campaigns", "/campaigns"),
+                ("GET /reports", "/reports"),
                 ("GET /iocs", "/iocs"),
                 ("GET /admin/users", "/admin/users"),
                 ("GET /admin/system", "/admin/system"),

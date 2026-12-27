@@ -61,6 +61,7 @@ PROTECTED_NAMES = (".env", "data", "venv", ".venv", ".git", ".scratch")
 
 BACKUP_ITEMS = [
     "app", "ai", "ingest", "detection", "deploy", "sql", "config", "tests",
+    "reports",  # plantillas del informe (se excluye reports/out en el respaldo)
     "requirements.txt", "requirements-dev.txt", "pytest.ini",
     "install.sh", "VERSION", "README.md", "config_loader.py", ".env.example",
 ]
@@ -482,7 +483,11 @@ def _iter_backup_files(base_dir: Path):
             yield path, item
         elif path.is_dir():
             for root, dirs, files in os.walk(path):
-                dirs[:] = sorted(d for d in dirs if d not in ("__pycache__", ".pytest_cache", ".git"))
+                dirs[:] = sorted(
+                    d for d in dirs
+                    if d not in ("__pycache__", ".pytest_cache", ".git")
+                    and not (item == "reports" and d == "out")  # informes generados: no van al backup
+                )
                 for name in sorted(files):
                     if name.endswith(".pyc"):
                         continue

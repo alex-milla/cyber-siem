@@ -69,6 +69,8 @@ class WebFakeClickHouse:
         # Para el contexto de campañas (detección): lista ordenada (subcadena SQL, filas)
         self.context_rows: list[tuple[str, list[tuple]]] | None = None
         self.related_rows: list[tuple] = [("zone-aie", 5)]
+        # Para informes semanales: lista ordenada (subcadena SQL, filas)
+        self.report_rows: list[tuple[str, list[tuple]]] | None = None
         self.fail = False
         self.queries: list[tuple[str, dict[str, Any]]] = []
 
@@ -86,6 +88,11 @@ class WebFakeClickHouse:
             raise RuntimeError("ClickHouse caído")
         if "FROM system.parts" in flat:
             return FakeResult(self.ch_parts_rows)
+        if self.report_rows is not None and "FROM siem." in flat:
+            for needle, rows in self.report_rows:
+                if needle in flat:
+                    return FakeResult(rows)
+            raise AssertionError(f"consulta de informe inesperada en WebFakeClickHouse: {flat}")
         if self.context_rows is not None and "FROM siem.events" in flat and (
             "zone_id = {zone:String}" in flat or ("zones:Array(String)" in flat and "ips:Array(String)" in flat)
         ):
@@ -181,6 +188,7 @@ def build_web_env(tmp_path, monkeypatch) -> WebEnv:
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "web-test.db"))
     monkeypatch.setenv("SIEM_SYSINFO_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("SIEM_UPDATER_BASE_DIR", str(tmp_path / "updater-base"))
+    monkeypatch.setenv("SIEM_REPORTS_OUT", str(tmp_path / "reports-out"))
     (tmp_path / "updater-base").mkdir(parents=True, exist_ok=True)
     engine = get_engine(tmp_path / "web-test.db")
     init_db(engine)

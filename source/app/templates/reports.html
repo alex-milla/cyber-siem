@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Informes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Informes</h1>
+    <p class="muted">Informe semanal por dominio: agregados (peticiones, bloqueos, IPs únicas, top IPs/ASN/paths), campañas confirmadas y sus análisis IA. Ámbito: <strong>{{ scope_label }}</strong> · fechas en UTC · máximo {{ max_range_days }} días.</p>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Generar informe semanal</h2>
+  <form method="post" action="/reports/generate" class="filters">
+    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <label>Desde (UTC)
+      <input type="date" name="start" value="{{ form_start }}" required>
+    </label>
+    <label>Hasta (UTC)
+      <input type="date" name="end" value="{{ form_end }}" required>
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary" type="submit">Generar informe</button>
+      <span class="muted small">Por defecto, la última semana completa (7 días). Se guarda Markdown, HTML y PDF (el PDF requiere weasyprint en el servidor).</span>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Informes generados ({{ reports|length }})</h2>
+  {% if reports %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Semana (UTC)</th><th>Generado (UTC)</th><th>Tamaño</th><th>Descargar</th></tr></thead>
+      <tbody>
+        {% for r in reports %}
+        <tr>
+          <td class="mono nowrap">{{ r.week_start }} → {{ r.week_end }}</td>
+          <td class="nowrap">{{ r.modified_at|dt_short }}</td>
+          <td class="mono nowrap">{{ r.size|filesizeformat(true) }}</td>
+          <td class="nowrap report-links">
+            {% if r.files.md %}<a class="btn btn-sm" href="/reports/files/{{ r.files.md.name }}{{ scope.qs() }}">Markdown</a>{% endif %}
+            {% if r.files.html %}<a class="btn btn-sm" href="/reports/files/{{ r.files.html.name }}{{ scope.qs() }}">HTML</a>{% endif %}
+            {% if r.files.pdf %}<a class="btn btn-sm btn-primary" href="/reports/files/{{ r.files.pdf.name }}{{ scope.qs() }}">PDF</a>{% endif %}
+            {% if not r.files.pdf %}<span class="muted small" title="Sin PDF: weasyprint no está disponible en el servidor">sin PDF</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Todavía no hay informes generados para este ámbito. Elige el rango y pulsa «Generar informe».</p>
+  {% endif %}
+</section>
+{% endblock %}
