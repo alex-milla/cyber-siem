@@ -857,6 +857,12 @@ class Updater:
         res = self._run(["systemctl", "enable", "--now", *timers], timeout=60)
         if not self._ok(res):
             self.log("Aviso: no se pudieron habilitar los timers: " + ", ".join(timers), logging.WARNING)
+            return
+        # Re-aplicar la programación (p. ej. si cambió el intervalo por defecto del poller);
+        # si existe un override.conf puesto desde Admin → Ajustes, systemd lo respeta.
+        res2 = self._run(["systemctl", "restart", *timers], timeout=60)
+        if not self._ok(res2):
+            self.log("Aviso: no se pudieron reiniciar los timers: " + ", ".join(timers), logging.WARNING)
 
     def _render_units(self) -> None:
         units = render_systemd_units(self.paths.base_dir, self.systemd_dir)

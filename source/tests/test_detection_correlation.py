@@ -366,8 +366,8 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
     assert "dedupe_key" not in cols
 
     applied = migrations.apply_migrations(eng)
-    assert applied == [1, 2, 3]
-    assert migrations.schema_version(eng) == 3
+    assert applied == [1, 2, 3, 4]
+    assert migrations.schema_version(eng) == 4
     cols = {c["name"] for c in inspect(eng).get_columns("campaign")}
     assert {
         "rule_id", "rule_name", "selector", "dedupe_key", "created_at",
@@ -397,8 +397,8 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
 def test_ensure_schema_en_bd_nueva_aplica_migracion_y_crea_indice_unico(tmp_path):
     eng = create_engine(f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}")
     applied = migrations.ensure_schema(eng)
-    assert applied == [1, 2, 3]
-    assert migrations.schema_version(eng) == 3
+    assert applied == [1, 2, 3, 4]
+    assert migrations.schema_version(eng) == 4
     indexes = {idx["name"]: idx for idx in inspect(eng).get_indexes("campaign")}
     assert "ix_campaign_dedupe_key" in indexes and indexes["ix_campaign_dedupe_key"]["unique"]
     assert migrations.ensure_schema(eng) == []

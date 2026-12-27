@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block title %}Ajustes{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Ajustes</h1>
+    <p class="muted">Parámetros del poller, la detección y los informes. Se guardan en la base de datos como override sobre <code>config/config.yaml</code> (el YAML no se modifica) y se aplican en la siguiente pasada.</p>
+  </div>
+</div>
+
+{% if errors %}
+<div class="alert alert-error">
+  {% for e in errors %}<div>{{ e }}</div>{% endfor %}
+</div>
+{% endif %}
+{% if timer_warning %}
+<div class="alert alert-error">{{ timer_warning }}</div>
+{% endif %}
+
+<form method="post" action="/admin/settings">
+  {% for section in sections %}
+  <section class="card">
+    <h2>{{ section.label }}</h2>
+    <div class="settings-grid">
+      {% for s in section.fields %}
+      <div class="setting-row">
+        <div class="setting-field">
+          <label for="set-{{ s.key }}">{{ s.label }}
+            {% if s.overridden %}<span class="badge status-analyzed">override BD</span>{% endif %}
+          </label>
+          {% if s.kind == 'bool' %}
+          <label class="inline-check">
+            <input type="checkbox" id="set-{{ s.key }}" name="{{ s.key }}" value="1" {{ 'checked' if s.value }}>
+            Activado
+          </label>
+          {% elif s.kind == 'int' %}
+          <input type="number" id="set-{{ s.key }}" name="{{ s.key }}" value="{{ s.value }}" min="{{ s.minimum }}" max="{{ s.maximum }}" required class="order-input">
+          {% else %}
+          <textarea id="set-{{ s.key }}" name="{{ s.key }}" rows="3" class="mono" spellcheck="false">{{ s.value|join('\n') if s.value is not string else s.value }}</textarea>
+          {% endif %}
+        </div>
+        <div class="setting-help muted small">
+          {{ s.help }}
+          {% if s.kind == 'int' %}<div>Rango: {{ s.minimum }}–{{ s.maximum }} · por defecto {{ s.default }}.</div>{% endif %}
+          {% if s.kind in ('list', 'regex_list') %}<div>Una entrada por línea · por defecto: vacío.</div>{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+  <div class="filter-actions" style="margin-bottom:1rem">
+    <button class="btn btn-primary" type="submit">Guardar ajustes</button>
+    <span class="muted small">Al guardar se re-programa <code>siem-poller.timer</code> con el intervalo indicado (drop-in de systemd).</span>
+  </div>
+</form>
+
+<section class="card">
+  <h2>Programadores (systemd)</h2>
+  {% if timers %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Timer</th><th>Servicio</th><th>Próxima ejecución</th><th>Falta</th><th>Última</th></tr></thead>
+      <tbody>
+        {% for t in timers %}
+        <tr>
+          <td class="mono small">{{ t.unit }}</td>
+          <td class="mono small">{{ t.activates }}</td>
+          <td class="small">{{ t.next }}</td>
+          <td class="small">{{ t.left }}</td>
+          <td class="small">{{ t.last }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">No se ha podido consultar <code>systemctl list-timers</code> (systemd no disponible en este entorno). En el LXC verás aquí la próxima ejecución de cada timer.</p>
+  {% endif %}
+  <p class="muted small">Poller: cada {{ sections[0].fields[0].value }} min · Detección: diaria 06:00 · Triaje: diario 06:15 · Informe: lunes 06:30 · Backup SQLite: diario 03:30.</p>
+</section>
+{% endblock %}

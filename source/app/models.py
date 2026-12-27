@@ -170,6 +170,16 @@ class LlmCallLog(SQLModel, table=True):
     created_at: datetime
 
 
+class AppSetting(SQLModel, table=True):
+    """Ajuste editable desde Admin → Ajustes (override sobre config/config.yaml)."""
+
+    __tablename__ = "app_setting"
+
+    key: str = Field(primary_key=True)
+    value: str = ""
+    updated_at: datetime | None = None
+
+
 class PollState(SQLModel, table=True):
     zone_id: str = Field(primary_key=True)
     last_ts: datetime  # aware UTC; hasta dónde se ingirió en la última pasada correcta

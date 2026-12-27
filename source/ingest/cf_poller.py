@@ -620,6 +620,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cfg = load_config()
+        # Overrides guardados desde Admin → Ajustes (si la BD existe; en --dry-run no se crea)
+        from app import settings as app_settings
+
+        cfg = app_settings.apply_overrides(cfg)
     except Exception as exc:
         log.error("no se pudo cargar la configuración: %s", exc)
         return 2

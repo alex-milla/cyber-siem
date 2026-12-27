@@ -402,6 +402,12 @@ def main(argv: list[str] | None = None) -> int:
 
     load_env()
     config = load_config()
+    try:
+        from app import settings as app_settings
+
+        config = app_settings.apply_overrides(config)
+    except Exception:  # noqa: BLE001 - sin ajustes en BD se usa el YAML tal cual
+        pass
     cfg = config.get("detection") or {}
     try:
         whitelist = parse_whitelist(cfg.get("whitelist"))

@@ -1,9 +1,9 @@
 [Unit]
-Description=Poll Cloudflare cada 15 minutos (SIEM-LXC)
+Description=Poll Cloudflare cada hora (SIEM-LXC; intervalo configurable en Admin → Ajustes)
 
 [Timer]
 OnBootSec=2min
-OnUnitActiveSec=15min
+OnUnitActiveSec=60min
 AccuracySec=30s
 Persistent=true
 Unit=siem-poller.service

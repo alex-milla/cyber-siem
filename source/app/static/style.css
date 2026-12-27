@@ -338,6 +338,16 @@ table.data tfoot td { border-top: 1px solid var(--border); padding: .45rem .55re
 .job-fill { display: block; height: 100%; background: var(--accent); border-radius: 999px; transition: width .3s ease; }
 .ai-job .alert { margin: .4rem 0 0; }
 
+/* admin ajustes */
+.settings-grid { display: flex; flex-direction: column; gap: .9rem; }
+.setting-row { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(220px, 1fr); gap: .9rem; align-items: start; }
+.setting-field { display: flex; flex-direction: column; gap: .3rem; }
+.setting-field label { color: var(--text); font-size: .86rem; font-weight: 500; }
+.setting-field input[type="number"] { width: 130px; }
+.setting-field textarea { width: 100%; }
+.setting-help { padding-top: 1.35rem; }
+@media (max-width: 800px) { .setting-row { grid-template-columns: 1fr; } .setting-help { padding-top: 0; } }
+
 /* admin IA / APIs */
 .order-row { display: flex; align-items: center; gap: .45rem; margin-bottom: .25rem; }
 .order-input { width: 72px; }

@@ -122,6 +122,12 @@ def _default_ai_summary_enabled() -> bool:
         from config_loader import load_config
 
         cfg = load_config()
+        try:
+            from app import settings as app_settings
+
+            cfg = app_settings.apply_overrides(cfg)
+        except Exception:  # noqa: BLE001
+            pass
         return bool(((cfg.get("reports") or {}).get("ai_summary", True)))
     except Exception:  # noqa: BLE001
         return True

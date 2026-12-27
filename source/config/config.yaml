@@ -7,7 +7,7 @@ tenancy:
   zone_tenant_map: {}                # ej. {"otro-dominio.com": "cliente-futuro"}
 
 cloudflare:
-  poll_interval_min: 15              # retención Free corta: no bajar de 30
+  poll_interval_min: 60              # cada hora (editable en Admin → Ajustes; datasets adaptativos retienen 31 días)
   fetch_limit: 1000                  # page size por pasada
   datasets: ["firewall", "http_agg"]
   lookback_hours: 24                 # primera pasada / zona sin checkpoint

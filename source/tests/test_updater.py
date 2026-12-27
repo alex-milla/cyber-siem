@@ -293,6 +293,7 @@ def test_update_completa_swap_backup_validacion_y_reinicio(app_dir, tmp_path, mo
     assert any("-m app.migrations" in c for c in cmds)
     assert any("systemctl daemon-reload" in c for c in cmds)
     assert any("systemctl enable --now siem-poller.timer" in c for c in cmds)
+    assert any("systemctl restart siem-poller.timer" in c for c in cmds)  # re-aplica OnUnitActiveSec tras actualizar
     assert any("systemctl restart siem-web.service" in c for c in cmds)
     assert not any("pip install" in c for c in cmds)  # requirements sin cambios
 

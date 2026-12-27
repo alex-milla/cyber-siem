@@ -17,6 +17,7 @@ Historial:
   1. Campaign: rule_id, rule_name, selector, dedupe_key (+ índice único), created_at
   2. Campaign: triage_priority, triage_one_liner, triaged_at; tabla aiquery
   3. Tablas llm_profile, llm_task, llm_job, llm_lock, llm_call_log (config IA en BD)
+  4. Tabla app_setting (ajustes editables desde Admin → Ajustes)
 """
 from __future__ import annotations
 
@@ -149,11 +150,22 @@ def _m003_llm_config(conn: Any) -> None:
     )
 
 
+def _m004_app_settings(conn: Any) -> None:
+    """Ajustes editables desde la consola (overrides sobre config/config.yaml)."""
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS app_setting ("
+        "key VARCHAR PRIMARY KEY, "
+        "value VARCHAR NOT NULL DEFAULT '', "
+        "updated_at DATETIME)"
+    )
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
     (2, _m002_ai_tasks),
     (3, _m003_llm_config),
+    (4, _m004_app_settings),
 ]
 
 
