@@ -62,6 +62,10 @@ class WebFakeClickHouse:
         self.daily_rows: list[tuple[date, str, int, int, int, int]] = []
         self.event_rows: list[tuple] = []
         self.unique_ips_by_zone: dict[str, int] = {}
+        self.ch_parts_rows: list[tuple] = [
+            ("events", 2_500_000, 1234, 3),
+            ("daily_stats", 40_000, 90, 1),
+        ]
         self.fail = False
         self.queries: list[tuple[str, dict[str, Any]]] = []
 
@@ -77,6 +81,8 @@ class WebFakeClickHouse:
         self.queries.append((flat, params))
         if self.fail:
             raise RuntimeError("ClickHouse caído")
+        if "FROM system.parts" in flat:
+            return FakeResult(self.ch_parts_rows)
         zones = set(str(z) for z in (params.get("zones") or []))
         if "FROM siem.daily_stats FINAL" in flat and "GROUP BY day" in flat:
             agg: dict[date, list[int]] = {}
@@ -159,6 +165,9 @@ class WebEnv:
 
 def build_web_env(tmp_path, monkeypatch) -> WebEnv:
     monkeypatch.setenv("APP_SECRET_KEY", "test-secret-key-for-tests")
+    # Aísla SQLite y la info de disco del árbol real del proyecto (source/data, venv...).
+    monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "web-test.db"))
+    monkeypatch.setenv("SIEM_SYSINFO_BASE_DIR", str(tmp_path))
     engine = get_engine(tmp_path / "web-test.db")
     init_db(engine)
     today = utcnow().date()

@@ -33,7 +33,11 @@
         {% for ev in result['items'] %}
         <tr>
           <td class="mono nowrap">{{ ev.datetime|dt }}</td>
-          <td>{{ zone_domains.get(ev.zone_id, ev.zone_id) }}</td>
+          <td class="nowrap">
+            {% set meta = zone_meta.get(ev.zone_id) %}
+            <span class="dom"><span class="dom-dot {{ meta.color if meta else '' }}"></span><strong>{{ meta.domain if meta else ev.zone_id }}</strong></span>
+            {% if meta and meta.tenant %}<div class="small muted">{{ meta.tenant }}</div>{% endif %}
+          </td>
           <td class="mono nowrap">{{ ev.client_ip }}</td>
           <td>{{ ev.country }}</td>
           <td class="small" title="AS{{ ev.asn }} {{ ev.asn_name }}">AS{{ ev.asn }}{% if ev.asn_name %} · {{ ev.asn_name }}{% endif %}</td>

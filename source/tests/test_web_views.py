@@ -1,17 +1,24 @@
 """Tests de las vistas y APIs de la consola: eventos, stats, campañas, IoCs y usuarios."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlmodel import Session, select
 
+from app import sysinfo
 from app.auth import verify_password
-from app.create_admin import upsert_user
+from app.create_admin import admin_exists, upsert_user
 from app.models import Campaign, Ioc, PollState, User
 from app.templating import render_markdown_safe
 from tests.conftest import utc
 from tests.web_fakes import build_web_env, event_row, kpis
+
+SOURCE_DIR = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
@@ -493,13 +500,16 @@ def test_create_admin_upsert_user(env):
         assert verify_password(user3, "clavebuena3")
 
         for args, expected in [
-            (("x", "clavebuena1", "client", None), "--tenant"),
-            (("y", "clavebuena1", "client", "no-existe"), "no existe"),
-            (("z", "corta", "admin", None), "al menos 8"),
-            (("w", "clavebuena1", "root", None), "Rol no válido"),
+            (("ab", "clavebuena1", "admin", None), "Nombre de usuario no válido"),
+            (("con espacio", "clavebuena1", "admin", None), "Nombre de usuario no válido"),
+            (("xxx", "clavebuena1", "client", None), "--tenant"),
+            (("yyy", "clavebuena1", "client", "no-existe"), "no existe"),
+            (("zzz", "corta", "admin", None), "al menos 8"),
+            (("www", "clavebuena1", "root", None), "Rol no válido"),
         ]:
             with pytest.raises(ValueError, match=expected):
                 upsert_user(s, *args)
+        assert admin_exists() is True
 
 
 def test_dashboard_muestra_ultima_ingesta(env):
@@ -511,3 +521,184 @@ def test_dashboard_muestra_ultima_ingesta(env):
     assert r.status_code == 200
     assert "2026-12-27 12:00:00 UTC" in r.text
     assert "alexmilla.net" in r.text
+
+
+# --------------------------------------------------------------------------- dominio/tenant visible
+
+
+def test_events_distingue_dominio_tenant_y_color(env):
+    env.login("admin")
+    r = env.client.get("/events")
+    assert r.status_code == 200
+    # Cada fila muestra dominio + tenant propietario y un punto de color por dominio
+    assert '<span class="dom-dot dom-c' in r.text
+    assert "<strong>alexmilla.net</strong>" in r.text
+    assert "<strong>client.example</strong>" in r.text
+    assert '<div class="small muted">alex-proyectos</div>' in r.text
+    assert '<div class="small muted">cliente-x</div>' in r.text
+    # Cabecera con el ámbito activo y selector de dominio dentro de los filtros
+    assert "Mostrando todos los dominios (3)" in r.text
+    assert '<select name="zone">' in r.text
+    assert ">aiexplore.tech</option>" in r.text
+
+    # Filtro de dominio en la propia barra de filtros (con HTMX)
+    r = env.client.get("/events?zone=zone-aie", headers={"HX-Request": "true"})
+    assert r.status_code == 200
+    assert "3.3.3.3" in r.text and "1.1.1.1" not in r.text
+    assert "Mostrando solo" not in r.text  # es el fragmento, sin cabecera
+
+    r = env.client.get("/events?zone=zone-aie")
+    assert "Mostrando solo <strong>aiexplore.tech</strong>" in r.text
+    assert "3.3.3.3" in r.text and "1.1.1.1" not in r.text
+    # El filtro de dominio conserva la selección al pintar el desplegable
+    assert 'value="zone-aie" selected' in r.text
+
+    env.login("analyst")
+    r = env.client.get("/events")
+    assert "alexmilla.net" in r.text and "aiexplore.tech" in r.text
+    assert '<div class="small muted">alex-proyectos</div>' in r.text
+    assert "cliente-x" not in r.text and "client.example" not in r.text
+    assert "Mostrando todos los dominios de <strong>alex-proyectos</strong>" in r.text
+    assert 'value="zone-cli"' not in r.text
+    assert '<input type="hidden" name="tenant" value="%d">' % env.tenant_a in r.text
+
+    # El analista no puede saltar a otro tenant/dominio por query string
+    r = env.client.get(f"/events?tenant={env.tenant_b}&zone=zone-cli")
+    assert "4.4.4.4" not in r.text and "client.example" not in r.text
+    assert "1.1.1.1" in r.text
+
+
+def test_campaigns_y_detalle_muestran_dominio_y_tenant(env):
+    env.login("admin")
+    r = env.client.get("/campaigns")
+    assert r.status_code == 200
+    assert '<span class="dom-dot dom-c' in r.text
+    assert '<div class="small muted">alex-proyectos</div>' in r.text
+    assert '<div class="small muted">cliente-x</div>' in r.text
+
+    r = env.client.get(f"/campaigns/{env.campaigns['net']}?tenant={env.tenant_a}")
+    assert r.status_code == 200
+    assert "alexmilla.net" in r.text and "alex-proyectos" in r.text
+    assert '<span class="dom-dot dom-c' in r.text
+
+
+# --------------------------------------------------------------------------- ocupación de disco
+
+
+def test_admin_system_disco_y_permisos(env):
+    env.login("admin")
+    r = env.client.get("/admin/system")
+    assert r.status_code == 200
+    assert "Sistema de ficheros" in r.text
+    assert "SQLite (metadatos)" in r.text and "web-test.db" in r.text
+    assert "ClickHouse (base" in r.text
+    assert "events" in r.text and "daily_stats" in r.text
+    assert "2.4 MiB" in r.text  # 2_500_000 bytes en binario
+    assert "Journal de systemd" in r.text
+    assert "90 días" in r.text
+    # Si ClickHouse no responde, la página sigue funcionando
+    sysinfo.clear_cache()
+    env.ch.fail = True
+    r = env.client.get("/admin/system")
+    assert r.status_code == 200 and "ClickHouse no disponible" in r.text
+    env.ch.fail = False
+    sysinfo.clear_cache()
+
+    # Tarjeta de almacenamiento en el dashboard solo para admin
+    r = env.client.get("/")
+    assert "Almacenamiento del LXC" in r.text and 'href="/admin/system"' in r.text
+
+    for username in ("analyst", "client"):
+        env.login(username)
+        assert env.client.get("/admin/system").status_code == 403
+        r = env.client.get("/")
+        assert r.status_code == 200 and "Almacenamiento del LXC" not in r.text
+        assert 'href="/admin/system"' not in r.text
+
+
+def test_sysinfo_collect_y_cache(env, tmp_path):
+    sysinfo.clear_cache()
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "app.txt").write_bytes(b"x" * 100)
+    data = base / "data"
+    data.mkdir()
+    (data / "ignored.bin").write_bytes(b"y" * 1000)
+
+    info = sysinfo.collect_disk_info(env.ch, base_dir=base, use_cache=False)
+    fs = info["fs"]
+    assert fs["path"] == str(base)
+    assert fs["total"] > 0 and fs["used"] > 0 and 0 <= fs["percent"] <= 100
+    assert fs["level"] in ("ok", "warn", "crit")
+    names = [f["name"] for f in info["sqlite"]["files"]]
+    assert names[0] == "web-test.db"
+    assert set(names) <= {"web-test.db", "web-test.db-wal", "web-test.db-shm"}
+    assert info["sqlite"]["total"] == sum(f["bytes"] for f in info["sqlite"]["files"]) > 0
+    assert info["clickhouse"]["available"] is True
+    assert info["clickhouse"]["total_bytes"] == 2_540_000
+    assert info["clickhouse"]["tables"][0] == {"table": "events", "bytes": 2_500_000, "rows": 1234, "parts": 3}
+    # Tamaño de la app: todo el directorio base (la BD de test vive fuera de base/)
+    assert info["app"]["bytes"] == 1100
+    assert "journal" in info["logs"]
+
+    # Sin ClickHouse o con ClickHouse caído: disponible=False, sin excepción
+    assert sysinfo.collect_disk_info(None, base_dir=base, use_cache=False)["clickhouse"]["available"] is False
+    env.ch.fail = True
+    assert sysinfo.collect_disk_info(env.ch, base_dir=base, use_cache=False)["clickhouse"]["available"] is False
+    env.ch.fail = False
+
+    # Caché: la segunda llamada devuelve lo mismo aunque cambien los datos
+    sysinfo.clear_cache()
+    first = sysinfo.collect_disk_info(env.ch, base_dir=base)
+    env.ch.ch_parts_rows = []
+    second = sysinfo.collect_disk_info(env.ch, base_dir=base)
+    assert second is first
+    sysinfo.clear_cache()
+    third = sysinfo.collect_disk_info(env.ch, base_dir=base)
+    assert third["clickhouse"]["tables"] == []
+
+
+# --------------------------------------------------------------------------- create_admin CLI
+
+
+def _run_create_admin(tmp_path: Path, *args: str, stdin: str | None = None):
+    env_vars = dict(os.environ)
+    env_vars["SQLITE_PATH"] = str(tmp_path / "cli.db")
+    env_vars["SIEM_ENV_FILE"] = str(tmp_path / "no-existe.env")
+    return subprocess.run(
+        [sys.executable, str(SOURCE_DIR / "app" / "create_admin.py"), *args],
+        input=stdin,
+        text=True,
+        capture_output=True,
+        env=env_vars,
+        cwd=str(tmp_path),
+        timeout=60,
+    )
+
+
+def test_create_admin_cli_password_stdin_y_check_admin(tmp_path):
+    # Sin admin todavía
+    assert _run_create_admin(tmp_path, "--check-admin").returncode == 1
+
+    r = _run_create_admin(tmp_path, "--username", "jefecli", "--password-stdin", stdin="clavebuena1\n")
+    assert r.returncode == 0 and "Usuario creado: jefecli (rol admin)" in r.stdout
+    assert _run_create_admin(tmp_path, "--check-admin").returncode == 0
+
+    # Reejecutar con el mismo usuario actualiza la contraseña (upsert)
+    r = _run_create_admin(tmp_path, "--username", "jefecli", "--password-stdin", stdin="otraclave2\n")
+    assert r.returncode == 0 and "Usuario actualizado: jefecli" in r.stdout
+
+    r = _run_create_admin(tmp_path, "--username", "otro", "--password-stdin", stdin="corta\n")
+    assert r.returncode == 1 and "al menos 8" in r.stderr
+    r = _run_create_admin(tmp_path, "--username", "ab", "--password-stdin", stdin="clavebuena1\n")
+    assert r.returncode == 1 and "Nombre de usuario no válido" in r.stderr
+
+    # El hash guardado corresponde a la última contraseña
+    from sqlmodel import Session as _Session
+
+    from app.db import get_engine as _get_engine
+    from app.models import User as _User
+
+    with _Session(_get_engine(tmp_path / "cli.db")) as s:
+        u = s.exec(select(_User).where(_User.username == "jefecli")).one()
+        assert verify_password(u, "otraclave2") and not verify_password(u, "clavebuena1")

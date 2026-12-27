@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Sistema{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Sistema</h1>
+    <p class="muted">Ocupación de disco del LXC · datos de {{ info.generated_at|dt }} (caché de 30 s)</p>
+  </div>
+  <a class="btn" href="/admin/system">Actualizar</a>
+</div>
+
+<section class="card">
+  <h2>Sistema de ficheros</h2>
+  <div class="disk-bar disk-bar-lg"><span class="disk-fill {{ info.fs.level }}" style="width: {{ info.fs.percent }}%"></span></div>
+  <div class="disk-stats">
+    <div><span class="kpi-label">Usado</span><span class="mono">{{ info.fs.used|filesizeformat(true) }} ({{ '%.1f'|format(info.fs.percent) }}%)</span></div>
+    <div><span class="kpi-label">Libre</span><span class="mono">{{ info.fs.free|filesizeformat(true) }}</span></div>
+    <div><span class="kpi-label">Total</span><span class="mono">{{ info.fs.total|filesizeformat(true) }}</span></div>
+    <div><span class="kpi-label">Ruta analizada</span><span class="mono">{{ info.fs.path }}</span></div>
+  </div>
+  {% if info.fs.level == 'crit' %}
+  <p class="alert alert-error">Disco por encima del 90%: revisa la retención, los logs o amplía el disco del LXC.</p>
+  {% elif info.fs.level == 'warn' %}
+  <p class="alert alert-error">Disco por encima del 80%: conviene revisar qué está creciendo.</p>
+  {% endif %}
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>SQLite (metadatos)</h2>
+    <table class="data">
+      <thead><tr><th>Fichero</th><th>Tamaño</th></tr></thead>
+      <tbody>
+        {% for f in info.sqlite.files %}
+        <tr><td class="mono">{{ f.name }}</td><td class="mono nowrap">{{ f.bytes|filesizeformat(true) }}</td></tr>
+        {% endfor %}
+        <tr><td><strong>Total</strong></td><td class="mono nowrap"><strong>{{ info.sqlite.total|filesizeformat(true) }}</strong></td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>ClickHouse (base <code>siem</code>)</h2>
+    {% if info.clickhouse.available %}
+    <table class="data">
+      <thead><tr><th>Tabla</th><th>Filas</th><th>Partes</th><th>En disco</th></tr></thead>
+      <tbody>
+        {% for t in info.clickhouse.tables %}
+        <tr>
+          <td class="mono">{{ t.table }}</td>
+          <td class="mono nowrap">{{ t.rows|num }}</td>
+          <td class="mono">{{ t.parts }}</td>
+          <td class="mono nowrap">{{ t.bytes|filesizeformat(true) }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="4" class="empty">Sin datos en la base <code>siem</code>.</td></tr>
+        {% endfor %}
+      </tbody>
+      {% if info.clickhouse.tables %}
+      <tfoot>
+        <tr><td colspan="3"><strong>Total</strong></td><td class="mono nowrap"><strong>{{ info.clickhouse.total_bytes|filesizeformat(true) }}</strong></td></tr>
+      </tfoot>
+      {% endif %}
+    </table>
+    {% else %}
+    <p class="muted">ClickHouse no disponible ahora mismo; no se puede calcular el tamaño de sus tablas.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="card">
+  <h2>Logs y aplicación</h2>
+  <table class="data">
+    <thead><tr><th>Elemento</th><th>Detalle</th><th>Tamaño</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>Journal de systemd</td>
+        <td class="small muted">{{ info.logs.journal.text }}</td>
+        <td class="mono nowrap">{% if info.logs.journal.bytes is not none %}{{ info.logs.journal.bytes|filesizeformat(true) }}{% else %}—{% endif %}</td>
+      </tr>
+      <tr>
+        <td>Log de ClickHouse</td>
+        <td class="small muted mono">/var/log/clickhouse-server</td>
+        <td class="mono nowrap">{{ info.logs.clickhouse|filesizeformat(true) }}</td>
+      </tr>
+      <tr>
+        <td>Aplicación (código + venv, sin <code>data/</code>)</td>
+        <td class="small muted mono">{{ info.fs.path }}</td>
+        <td class="mono nowrap">{{ info.app.bytes|filesizeformat(true) }}</td>
+      </tr>
+    </tbody>
+  </table>
+  <p class="muted small">Retención de eventos en ClickHouse: 90 días por TTL de <code>siem.events</code> (los datos antiguos se purgan solos).</p>
+</section>
+{% endblock %}

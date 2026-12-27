@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1 class="mono">Campaña {{ campaign.id }}</h1>
-    <p class="muted">Dominio <strong>{{ domain }}</strong>
+    <p class="muted">Dominio <span class="dom"><span class="dom-dot {{ zone_color }}"></span><strong>{{ domain }}</strong></span>{% if tenant_name %} · tenant <strong>{{ tenant_name }}</strong>{% endif %}
       · <span class="badge {{ STATUS_CSS.get(campaign.status, '') }}">{{ STATUS_LABELS.get(campaign.status, campaign.status) }}</span>
       {% if campaign.severity %}<span class="badge {{ SEVERITY_CSS.get(campaign.severity, '') }}">severidad {{ SEVERITY_LABELS.get(campaign.severity, campaign.severity) }}</span>{% endif %}
     </p>
@@ -17,7 +17,7 @@
     <h2>Resumen</h2>
     <dl class="kv">
       <dt>ID</dt><dd class="mono">{{ campaign.id }}</dd>
-      <dt>Dominio</dt><dd>{{ domain }}</dd>
+      <dt>Dominio</dt><dd><span class="dom"><span class="dom-dot {{ zone_color }}"></span>{{ domain }}</span>{% if tenant_name %} <span class="muted">· {{ tenant_name }}</span>{% endif %}</dd>
       <dt>Inicio (UTC)</dt><dd>{{ campaign.started_at|dt }}</dd>
       <dt>Fin (UTC)</dt><dd>{{ campaign.ended_at|dt }}</dd>
       <dt>Eventos</dt><dd>{{ campaign.event_count|num }}</dd>

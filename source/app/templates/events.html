@@ -4,14 +4,27 @@
 <div class="page-head">
   <div>
     <h1>Eventos</h1>
-    <p class="muted">Rango máximo 31 días · fechas en UTC · el dominio se filtra con el selector superior.</p>
+    <p class="muted">
+      {% if scope.selected_zone %}Mostrando solo <strong>{{ scope.selected_zone.domain }}</strong>{% if scope.selected_tenant %} · tenant <strong>{{ scope.selected_tenant.name }}</strong>{% endif %}
+      {% elif scope.selected_tenant %}Mostrando todos los dominios de <strong>{{ scope.selected_tenant.name }}</strong>
+      {% else %}Mostrando todos los dominios ({{ scope.zones|length }}){% endif %}
+      · Rango máximo 31 días · fechas en UTC
+    </p>
   </div>
 </div>
 
 <form class="filters card" method="get" action="/events" hx-get="/events" hx-target="#events-table" hx-push-url="true">
-  {% for k, v in scope.scope_params().items() %}
-  <input type="hidden" name="{{ k }}" value="{{ v }}">
-  {% endfor %}
+  {% if scope.selected_tenant %}
+  <input type="hidden" name="tenant" value="{{ scope.selected_tenant.id }}">
+  {% endif %}
+  <label>Dominio
+    <select name="zone">
+      <option value="">Todos los dominios</option>
+      {% for z in scope.zones %}
+      <option value="{{ z.cf_zone_id }}" {{ 'selected' if scope.selected_zone and scope.selected_zone.cf_zone_id == z.cf_zone_id }}>{{ z.domain }}</option>
+      {% endfor %}
+    </select>
+  </label>
   <label>Desde (UTC)
     <input type="date" name="from" value="{{ filters['from'] }}">
   </label>

@@ -35,7 +35,11 @@
         {% for c in campaigns %}
         <tr>
           <td class="mono nowrap"><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
-          <td>{{ zone_domains.get(c.zone_id, c.zone_id) }}</td>
+          <td class="nowrap">
+            {% set meta = zone_meta.get(c.zone_id) %}
+            <span class="dom"><span class="dom-dot {{ meta.color if meta else '' }}"></span><strong>{{ meta.domain if meta else c.zone_id }}</strong></span>
+            {% if meta and meta.tenant %}<div class="small muted">{{ meta.tenant }}</div>{% endif %}
+          </td>
           <td class="nowrap">{{ c.started_at|dt_short }}</td>
           <td class="nowrap">{{ c.ended_at|dt_short }}</td>
           <td>{{ c.event_count|num }}</td>

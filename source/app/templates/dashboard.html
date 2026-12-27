@@ -32,6 +32,21 @@
   </div>
 </section>
 
+{% if disk %}
+<section class="card disk-card" aria-label="Almacenamiento del LXC">
+  <div class="disk-head">
+    <div>
+      <h2>Almacenamiento del LXC</h2>
+      <p class="muted small">{{ disk.fs.path }} · {{ disk.generated_at|dt }}</p>
+    </div>
+    <a class="btn btn-sm" href="/admin/system">Ver desglose</a>
+  </div>
+  <div class="disk-bar"><span class="disk-fill {{ disk.fs.level }}" style="width: {{ disk.fs.percent }}%"></span></div>
+  <p class="disk-legend mono">{{ disk.fs.used|filesizeformat(true) }} / {{ disk.fs.total|filesizeformat(true) }} ({{ '%.1f'|format(disk.fs.percent) }}%) · libre {{ disk.fs.free|filesizeformat(true) }}</p>
+  {% if disk.fs.level != 'ok' %}<p class="alert alert-error">El disco está al {{ '%.1f'|format(disk.fs.percent) }}% de su capacidad. Revisa <a href="/admin/system">Sistema</a>.</p>{% endif %}
+</section>
+{% endif %}
+
 <section class="card">
   <h2>Serie diaria (últimos 14 días, UTC)</h2>
   <div id="daily-chart" class="chart" data-url="{{ chart_url }}">
@@ -49,7 +64,11 @@
       {% for c in recent_campaigns %}
         <tr>
           <td class="mono"><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
-          <td>{{ zone_domains.get(c.zone_id, c.zone_id) }}</td>
+          <td class="nowrap">
+            {% set meta = zone_meta.get(c.zone_id) %}
+            <span class="dom"><span class="dom-dot {{ meta.color if meta else '' }}"></span><strong>{{ meta.domain if meta else c.zone_id }}</strong></span>
+            {% if meta and meta.tenant %}<div class="small muted">{{ meta.tenant }}</div>{% endif %}
+          </td>
           <td class="nowrap">{{ c.started_at|dt_short }}</td>
           <td>{{ c.event_count|num }}</td>
           <td>{% if c.severity %}<span class="badge {{ SEVERITY_CSS.get(c.severity, '') }}">{{ SEVERITY_LABELS.get(c.severity, c.severity) }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>

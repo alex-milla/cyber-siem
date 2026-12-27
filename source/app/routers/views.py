@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from sqlmodel import Session, func, select
 
-from app import queries
+from app import queries, sysinfo
 from app.auth import (
     COOKIE_NAME,
     create_session,
@@ -215,6 +215,7 @@ def dashboard(
         )
 
     chart_url = "/api/stats/daily?" + urlencode({"days": 14, **scope.scope_params()})
+    disk = sysinfo.collect_disk_info(ch) if user.role == "admin" else None
     return render(
         request,
         "dashboard.html",
@@ -229,6 +230,8 @@ def dashboard(
             "poll_states": poll_states,
             "chart_url": chart_url,
             "zone_domains": scope.zone_domains(),
+            "zone_meta": scope.zone_meta(),
+            "disk": disk,
         },
     )
 
@@ -306,6 +309,7 @@ def _events_context(scope: Scope, ch: Any, params: dict[str, str]) -> dict[str, 
         "result": result,
         "errors": errors,
         "zone_domains": scope.zone_domains(),
+        "zone_meta": scope.zone_meta(),
         "action_values": action_values,
         "prev_url": prev_url,
         "next_url": next_url,
@@ -356,6 +360,7 @@ def campaigns_page(
             "campaigns": campaigns,
             "status_filter": status_filter,
             "zone_domains": scope.zone_domains(),
+            "zone_meta": scope.zone_meta(),
             "can_edit": user.role in ("admin", "analyst"),
         },
     )
@@ -387,6 +392,8 @@ def campaign_detail(
                 payload = parsed
         except (TypeError, ValueError):
             payload = None
+    meta = scope.zone_meta()
+    zone_meta = meta.get(campaign.zone_id) or {"domain": campaign.zone_id, "tenant": "", "color": ""}
     domain_by_id = {z.cf_zone_id: z.domain for z in scope.all_zones}
     return render(
         request,
@@ -395,12 +402,15 @@ def campaign_detail(
             "user": user,
             "scope": scope,
             "campaign": campaign,
-            "domain": domain_by_id.get(campaign.zone_id, campaign.zone_id),
+            "domain": zone_meta["domain"],
+            "tenant_name": zone_meta["tenant"],
+            "zone_color": zone_meta["color"],
             "analysis": analysis,
             "payload": payload,
             "can_edit": user.role in ("admin", "analyst"),
             "manual_statuses": MANUAL_CAMPAIGN_STATUSES,
             "zone_domains": domain_by_id,
+            "zone_meta": meta,
         },
     )
 
@@ -657,3 +667,16 @@ def users_delete(
     session.delete(target)
     session.commit()
     return RedirectResponse("/admin/users?ok=deleted", status_code=303)
+
+
+# --------------------------------------------------------------------------- sistema (admin)
+
+
+@router.get("/admin/system")
+def admin_system(
+    request: Request,
+    user: User = Depends(require_role("admin")),
+    ch: Any = Depends(get_ch),
+):
+    info = sysinfo.collect_disk_info(ch)
+    return render(request, "system.html", {"user": user, "info": info})

@@ -14,6 +14,8 @@ from sqlmodel import Session, select
 from app.models import Tenant, User, Zone
 
 ROLE_LABELS = {"admin": "Administrador", "analyst": "Analista", "client": "Cliente"}
+# Número de colores disponibles para distinguir dominios (clases CSS dom-c0..dom-c7).
+DOMAIN_COLOR_COUNT = 8
 
 
 @dataclass
@@ -34,6 +36,22 @@ class Scope:
 
     def zone_domains(self) -> dict[str, str]:
         return {z.cf_zone_id: z.domain for z in self.all_zones}
+
+    def zone_meta(self) -> dict[str, dict[str, str]]:
+        """Mapa zone_id -> {domain, tenant, color} para pintar dominio y propietario.
+
+        `color` es estable para el usuario (orden alfabético de sus dominios).
+        """
+        tenant_names = {t.id: t.name for t in self.tenants}
+        out: dict[str, dict[str, str]] = {}
+        ordered = sorted(self.all_zones, key=lambda z: z.domain.lower())
+        for idx, z in enumerate(ordered):
+            out[z.cf_zone_id] = {
+                "domain": z.domain,
+                "tenant": tenant_names.get(z.tenant_id, ""),
+                "color": f"dom-c{idx % DOMAIN_COLOR_COUNT}",
+            }
+        return out
 
     def scope_params(self) -> dict[str, str]:
         out: dict[str, str] = {}

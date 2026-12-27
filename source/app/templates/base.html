@@ -22,6 +22,7 @@
     {% endif %}
     {% if user.role == 'admin' %}
     <a href="/admin/users" class="{{ 'active' if request.url.path.startswith('/admin/users') else '' }}">Usuarios</a>
+    <a href="/admin/system" class="{{ 'active' if request.url.path.startswith('/admin/system') else '' }}">Sistema</a>
     {% endif %}
   </nav>
   {% if scope is defined and scope %}

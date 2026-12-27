@@ -2,14 +2,18 @@
 
 Uso:
     python -m app.create_admin [--username admin] [--role admin|analyst|client] [--tenant NOMBRE]
+    python -m app.create_admin --username admin --password-stdin   # contraseña por stdin (instalador)
+    python -m app.create_admin --check-admin                       # exit 0 si ya hay algún admin
 
-La contraseña se pide por consola (getpass, dos veces); nunca se pasa por argv.
-Si el usuario ya existe se actualizan su contraseña, rol y tenant.
+La contraseña se pide por consola (getpass, dos veces) o se lee de stdin con
+--password-stdin; nunca se pasa por argv. Si el usuario ya existe se actualizan
+su contraseña, rol y tenant.
 """
 from __future__ import annotations
 
 import argparse
 import getpass
+import re
 import sys
 from pathlib import Path
 
@@ -24,6 +28,15 @@ from app.db import get_sqlite_session, init_db  # noqa: E402
 from app.models import Tenant, User  # noqa: E402
 from config_loader import load_env  # noqa: E402
 
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+
+
+def admin_exists() -> bool:
+    """True si ya hay al menos un usuario con rol admin (crea las tablas si faltan)."""
+    init_db()
+    with get_sqlite_session() as session:
+        return session.exec(select(User).where(User.role == "admin")).first() is not None
+
 
 def upsert_user(
     session,
@@ -35,8 +48,8 @@ def upsert_user(
     """Crea o actualiza el usuario. Devuelve (usuario, creado). Lanza ValueError si algo no cuadra."""
     username = (username or "").strip()
     role = (role or "").strip().lower()
-    if not username or len(username) > 50:
-        raise ValueError("Nombre de usuario no válido")
+    if not USERNAME_RE.match(username):
+        raise ValueError("Nombre de usuario no válido (3-50 caracteres: letras, números, . _ -)")
     if role not in ROLES:
         raise ValueError(f"Rol no válido: {role!r} (usa {', '.join(ROLES)})")
     if not password or len(password) < 8:
@@ -82,16 +95,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--username", default="admin", help="Nombre de usuario (por defecto: admin)")
     parser.add_argument("--role", choices=ROLES, default="admin", help="Rol (por defecto: admin)")
     parser.add_argument("--tenant", default=None, help="Nombre del tenant (obligatorio para analyst/client)")
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Lee la contraseña de una línea de stdin (para el instalador; sin confirmación)",
+    )
+    parser.add_argument(
+        "--check-admin",
+        action="store_true",
+        help="No crea nada: sale con 0 si ya existe algún usuario admin y con 1 si no",
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.check_admin:
+            return 0 if admin_exists() else 1
         init_db()
         with get_sqlite_session() as session:
-            password = getpass.getpass("Contraseña: ")
-            confirm = getpass.getpass("Repite la contraseña: ")
-            if password != confirm:
-                print("ERROR: las contraseñas no coinciden.", file=sys.stderr)
-                return 1
+            if args.password_stdin:
+                password = sys.stdin.readline().rstrip("\r\n")
+            else:
+                password = getpass.getpass("Contraseña: ")
+                confirm = getpass.getpass("Repite la contraseña: ")
+                if password != confirm:
+                    print("ERROR: las contraseñas no coinciden.", file=sys.stderr)
+                    return 1
             user, created = upsert_user(session, args.username, password, args.role, args.tenant)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
