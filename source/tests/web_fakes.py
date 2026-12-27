@@ -168,6 +168,8 @@ def build_web_env(tmp_path, monkeypatch) -> WebEnv:
     # Aísla SQLite y la info de disco del árbol real del proyecto (source/data, venv...).
     monkeypatch.setenv("SQLITE_PATH", str(tmp_path / "web-test.db"))
     monkeypatch.setenv("SIEM_SYSINFO_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("SIEM_UPDATER_BASE_DIR", str(tmp_path / "updater-base"))
+    (tmp_path / "updater-base").mkdir(parents=True, exist_ok=True)
     engine = get_engine(tmp_path / "web-test.db")
     init_db(engine)
     today = utcnow().date()

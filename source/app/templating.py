@@ -12,6 +12,7 @@ from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
 
 from app.scope import ROLE_LABELS
+from app.version import current_version
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -46,6 +47,31 @@ SEVERITY_CSS = {
 }
 IOC_TYPES = ["ip", "domain", "user_agent", "path_pattern", "asn"]
 IOC_SOURCES = ["manual", "tweetfeed", "openphish", "artex"]
+UPDATE_STATE_LABELS = {
+    "idle": "Sin actividad",
+    "running": "En curso",
+    "success": "Completada",
+    "failed": "Fallida",
+    "rolled_back": "Revertida",
+}
+UPDATE_STATE_CSS = {
+    "idle": "u-idle",
+    "running": "u-running",
+    "success": "u-success",
+    "failed": "u-failed",
+    "rolled_back": "u-rolled",
+}
+UPDATE_PHASE_LABELS = {
+    "downloading": "Descargando release",
+    "backing_up": "Creando copia de seguridad",
+    "installing_deps": "Revisando dependencias",
+    "validating": "Validando el código nuevo",
+    "swapping": "Instalando el código nuevo",
+    "migrating": "Aplicando migraciones",
+    "restarting": "Reiniciando el servicio",
+    "rolling_back": "Revirtiendo al backup",
+    "done": "Terminado",
+}
 
 
 def fmt_dt(value: Any) -> str:
@@ -184,3 +210,7 @@ templates.env.globals["SEVERITY_LABELS"] = SEVERITY_LABELS
 templates.env.globals["SEVERITY_CSS"] = SEVERITY_CSS
 templates.env.globals["IOC_TYPES"] = IOC_TYPES
 templates.env.globals["IOC_SOURCES"] = IOC_SOURCES
+templates.env.globals["APP_VERSION"] = current_version()
+templates.env.globals["UPDATE_STATE_LABELS"] = UPDATE_STATE_LABELS
+templates.env.globals["UPDATE_STATE_CSS"] = UPDATE_STATE_CSS
+templates.env.globals["UPDATE_PHASE_LABELS"] = UPDATE_PHASE_LABELS

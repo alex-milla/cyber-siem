@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 from datetime import date, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -14,7 +15,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from sqlmodel import Session, func, select
 
-from app import queries, sysinfo
+from app import queries, sysinfo, updater
 from app.auth import (
     COOKIE_NAME,
     create_session,
@@ -29,7 +30,8 @@ from app.deps import get_ch, get_db
 from app.models import AiAnalysis, Campaign, Ioc, PollState, Tenant, User
 from app.scope import Scope, resolve_scope
 from app.templating import IOC_SOURCES, IOC_TYPES, render
-from app.timeutils import utcnow
+from app.timeutils import iso_z, utcnow
+from app.version import current_version, is_newer, normalize_version
 
 logger = logging.getLogger("siem.web")
 
@@ -680,3 +682,178 @@ def admin_system(
 ):
     info = sysinfo.collect_disk_info(ch)
     return render(request, "system.html", {"user": user, "info": info})
+
+
+# --------------------------------------------------------------------------- actualizaciones (admin)
+
+UPDATE_UNIT = "siem-update.service"
+UPDATE_OK_MESSAGES = {
+    "checked": "Comprobación de actualizaciones realizada.",
+    "requested": "Actualización programada. El servicio se reiniciará en unos segundos; esta página se recargará sola.",
+    "restore": "Restauración programada. El servicio se reiniciará en unos segundos; esta página se recargará sola.",
+}
+
+
+def _launch_update_unit() -> tuple[bool, str]:
+    """Arranca siem-update.service sin esperar a que termine (lo llama la consola)."""
+    try:
+        res = subprocess.run(
+            ["systemctl", "start", "--no-block", UPDATE_UNIT],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+    except Exception as exc:  # systemd no disponible (dev) o timeout
+        return False, str(exc)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or f"systemctl salió con {res.returncode}").strip()
+    return True, ""
+
+
+def _updates_page(
+    request: Request,
+    user: User,
+    *,
+    error: str | None = None,
+    ok: str = "",
+    status_code: int = 200,
+):
+    paths = updater.updater_paths()
+    latest = updater.read_latest_release(paths)
+    version = current_version()
+    status = updater.read_status(paths)
+    return render(
+        request,
+        "updates.html",
+        {
+            "user": user,
+            "version": version,
+            "latest": latest,
+            "update_available": bool(latest and is_newer(latest.get("version"), version)),
+            "status": status,
+            "running": bool(status.get("running")),
+            "backups": updater.list_backups(paths),
+            "history": list(reversed(updater.read_history(paths, limit=10))),
+            "log_tail": updater.read_log_tail(paths, lines=40),
+            "error": error,
+            "message": UPDATE_OK_MESSAGES.get(ok),
+            "unit": UPDATE_UNIT,
+            "keep_backups": updater.KEEP_BACKUPS,
+        },
+        status_code=status_code,
+    )
+
+
+@router.get("/admin/updates")
+def updates_page(
+    request: Request,
+    ok: str = "",
+    user: User = Depends(require_role("admin")),
+):
+    return _updates_page(request, user, ok=ok)
+
+
+@router.post("/admin/updates/check")
+def updates_check(
+    request: Request,
+    user: User = Depends(require_role("admin")),
+):
+    paths = updater.updater_paths()
+    try:
+        updater.fetch_latest_release(base_dir=paths.base_dir, force=True)
+    except Exception as exc:  # noqa: BLE001 - red, rate limit, tag raro...
+        logger.exception("updates: error consultando GitHub")
+        return _updates_page(request, user, error=f"No se pudo consultar GitHub: {exc}", status_code=502)
+    return RedirectResponse("/admin/updates?ok=checked", status_code=303)
+
+
+@router.post("/admin/updates/apply")
+def updates_apply(
+    request: Request,
+    tag: str = Form(""),
+    user: User = Depends(require_role("admin")),
+):
+    paths = updater.updater_paths()
+    if updater.is_running(paths):
+        return _updates_page(request, user, error="Ya hay una actualización o restauración en curso.", status_code=409)
+    tag = (tag or "").strip()
+    if not tag:
+        try:
+            tag = updater.fetch_latest_release(base_dir=paths.base_dir)["tag"]
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("updates: error consultando GitHub")
+            return _updates_page(request, user, error=f"No se pudo consultar GitHub: {exc}", status_code=502)
+    current = current_version()
+    if not updater.TAG_RE.match(tag) or not normalize_version(tag):
+        return _updates_page(request, user, error="Tag de versión no válido.", status_code=400)
+    if not is_newer(tag, current):
+        return _updates_page(
+            request, user, error=f"La versión {tag} no es más nueva que la instalada ({current}).", status_code=400
+        )
+    updater.write_request(
+        paths,
+        {
+            "action": "update",
+            "tag": tag,
+            "requested_by": user.username,
+            "requested_at": iso_z(utcnow()),
+        },
+    )
+    ok, err = _launch_update_unit()
+    if not ok:
+        try:
+            paths.request_file.unlink()
+        except OSError:
+            pass
+        return _updates_page(request, user, error=f"No se pudo arrancar {UPDATE_UNIT}: {err}", status_code=503)
+    return RedirectResponse("/admin/updates?ok=requested", status_code=303)
+
+
+@router.post("/admin/updates/restore")
+def updates_restore(
+    request: Request,
+    backup_id: str = Form(""),
+    restore_db: str = Form(""),
+    user: User = Depends(require_role("admin")),
+):
+    paths = updater.updater_paths()
+    if updater.is_running(paths):
+        return _updates_page(request, user, error="Ya hay una actualización o restauración en curso.", status_code=409)
+    backup = next((b for b in updater.list_backups(paths) if b.get("id") == backup_id), None)
+    if backup is None:
+        return _updates_page(request, user, error="Backup no encontrado.", status_code=400)
+    want_db = (restore_db or "").strip().lower() in ("1", "true", "on", "yes")
+    if want_db and not backup.get("has_db"):
+        return _updates_page(request, user, error="Ese backup no incluye base de datos.", status_code=400)
+    updater.write_request(
+        paths,
+        {
+            "action": "restore",
+            "backup_id": backup_id,
+            "restore_db": want_db,
+            "requested_by": user.username,
+            "requested_at": iso_z(utcnow()),
+        },
+    )
+    ok, err = _launch_update_unit()
+    if not ok:
+        try:
+            paths.request_file.unlink()
+        except OSError:
+            pass
+        return _updates_page(request, user, error=f"No se pudo arrancar {UPDATE_UNIT}: {err}", status_code=503)
+    return RedirectResponse("/admin/updates?ok=restore", status_code=303)
+
+
+@router.get("/admin/updates/status")
+def updates_status(
+    user: User = Depends(require_role("admin")),
+):
+    paths = updater.updater_paths()
+    status = updater.read_status(paths)
+    return {
+        "status": status,
+        "running": bool(status.get("running")),
+        "version": current_version(),
+        "log_tail": updater.read_log_tail(paths, lines=40),
+    }

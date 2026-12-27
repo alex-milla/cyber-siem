@@ -280,6 +280,33 @@ td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space
 .disk-card .alert { margin: .6rem 0 0; }
 table.data tfoot td { border-top: 1px solid var(--border); padding: .45rem .55rem; }
 
+/* actualizaciones */
+.version { color: var(--muted); font-size: .72rem; border: 1px solid var(--border); border-radius: 999px; padding: .05rem .45rem; }
+.state-badge.u-idle { color: var(--muted); }
+.state-badge.u-running { color: #7dd3fc; border-color: rgba(56, 189, 248, .5); background: rgba(56, 189, 248, .1); }
+.state-badge.u-success { color: #86efac; border-color: rgba(34, 197, 94, .5); background: rgba(34, 197, 94, .1); }
+.state-badge.u-failed { color: #fca5a5; border-color: rgba(239, 68, 68, .6); background: rgba(239, 68, 68, .14); }
+.state-badge.u-rolled { color: #fde68a; border-color: rgba(245, 158, 11, .5); background: rgba(245, 158, 11, .1); }
+.update-message { margin: .2rem 0 .6rem; font-size: .95rem; }
+.log {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: .6rem .75rem;
+  font-family: var(--mono);
+  font-size: .78rem;
+  line-height: 1.45;
+  color: #cbd5e1;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  margin: 0;
+}
+.backup-actions { display: flex; gap: .35rem; flex-wrap: wrap; }
+.release-notes { margin: .4rem 0 .8rem; }
+.release-notes h3, .release-notes h4, .release-notes h5 { margin: .6rem 0 .3rem; }
+
 /* htmx */
 .htmx-indicator { display: none; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline; }

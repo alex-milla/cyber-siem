@@ -23,6 +23,7 @@
     {% if user.role == 'admin' %}
     <a href="/admin/users" class="{{ 'active' if request.url.path.startswith('/admin/users') else '' }}">Usuarios</a>
     <a href="/admin/system" class="{{ 'active' if request.url.path.startswith('/admin/system') else '' }}">Sistema</a>
+    <a href="/admin/updates" class="{{ 'active' if request.url.path.startswith('/admin/updates') else '' }}">Actualizaciones</a>
     {% endif %}
   </nav>
   {% if scope is defined and scope %}
@@ -53,6 +54,7 @@
   </form>
   {% endif %}
   <div class="userbox">
+    <span class="version mono" title="Versión instalada">{{ APP_VERSION }}</span>
     <span class="user">{{ user.username }} <em>{{ ROLE_LABELS.get(user.role, user.role) }}</em></span>
     <form method="post" action="/logout">
       <button class="btn btn-sm" type="submit">Salir</button>

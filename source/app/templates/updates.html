@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block title %}Actualizaciones{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Actualizaciones</h1>
+    <p class="muted">
+      Versión instalada <strong class="mono"><span id="current-version">{{ version }}</span></strong>
+      {% if latest %} · última release conocida <strong class="mono">{{ latest.tag }}</strong> ({{ latest.fetched_at|dt }}){% endif %}
+      · la consola se reinicia unos segundos al actualizar o restaurar
+    </p>
+  </div>
+  <form method="post" action="/admin/updates/check">
+    <button class="btn" type="submit" {{ 'disabled' if running }}>Buscar actualizaciones</button>
+  </form>
+</div>
+
+<section class="card" id="update-status" data-url="/admin/updates/status" data-running="{{ '1' if running else '0' }}" data-state="{{ status.state }}">
+  <div class="disk-head">
+    <div>
+      <h2>Estado del actualizador</h2>
+      <p class="muted small">Servicio <code>{{ unit }}</code> · copia de seguridad automática antes de tocar nada</p>
+    </div>
+    <span id="update-state" class="badge state-badge {{ UPDATE_STATE_CSS.get(status.state, 'u-idle') }}">{{ UPDATE_STATE_LABELS.get(status.state, status.state) }}</span>
+  </div>
+  <p class="update-message"><span id="update-message">{{ status.message or '' }}</span>
+    <span id="update-phase" class="muted small">{% if status.phase and status.phase != 'done' %}{{ UPDATE_PHASE_LABELS.get(status.phase, status.phase) }}…{% endif %}</span>
+  </p>
+  <p id="update-error" class="alert alert-error" {% if not status.error %}hidden{% endif %}>{{ status.error or '' }}</p>
+  <dl class="kv">
+    <dt>Acción</dt><dd id="update-action">{{ status.action or '—' }}</dd>
+    <dt>Versión</dt><dd class="mono">{{ status.from_version or version }}{% if status.to_version %} → {{ status.to_version }}{% endif %}</dd>
+    <dt>Copia previa</dt><dd class="mono">{{ status.backup_id or '—' }}</dd>
+    <dt>Solicitada por</dt><dd>{{ status.requested_by or '—' }}</dd>
+    <dt>Inicio / fin (UTC)</dt><dd class="mono">{{ status.started_at|dt }} → {{ status.finished_at|dt if status.finished_at else '—' }}</dd>
+  </dl>
+  {% if log_tail %}
+  <h3>Últimas líneas del log</h3>
+  <pre id="update-log" class="log" aria-label="Log del actualizador">{{ log_tail }}</pre>
+  {% else %}
+  <pre id="update-log" class="log" aria-label="Log del actualizador" hidden></pre>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Release disponible</h2>
+  {% if latest and update_available %}
+    <p>Hay una versión nueva: <strong class="mono">{{ latest.tag }}</strong>{% if latest.name and latest.name != latest.tag %} · {{ latest.name }}{% endif %}
+      <span class="muted small">· publicada {{ latest.published_at or '—' }}</span></p>
+    {% if latest.body %}
+    <div class="narrative release-notes">{{ latest.body|md }}</div>
+    {% endif %}
+    <form method="post" action="/admin/updates/apply" class="inline-form" data-confirm="¿Actualizar a {{ latest.tag }}? Se hará una copia de seguridad, se validará el código nuevo y se reiniciará la consola.">
+      <input type="hidden" name="tag" value="{{ latest.tag }}">
+      <button class="btn btn-primary" type="submit" {{ 'disabled' if running }}>Actualizar a {{ latest.tag }}</button>
+      <span class="muted small">Descarga desde GitHub · backup · validación · reinicio · rollback automático si falla</span>
+    </form>
+  {% elif latest %}
+    <p class="muted">Estás en la última versión publicada (<span class="mono">{{ latest.tag }}</span>). Última comprobación: {{ latest.fetched_at|dt }}.</p>
+  {% else %}
+    <p class="muted">Todavía no se ha comprobado si hay versiones nuevas. Pulsa «Buscar actualizaciones» para consultar la última release en GitHub.</p>
+  {% endif %}
+  {% if latest and latest.html_url %}
+  <p class="muted small">Notas completas: <a href="{{ latest.html_url }}" target="_blank" rel="noopener noreferrer">{{ latest.html_url }}</a></p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Copias de seguridad ({{ backups|length }})</h2>
+  {% if backups %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr><th>Backup</th><th>Creado (UTC)</th><th>Versión</th><th>Contenido</th><th>Tamaño</th><th>Restaurar</th></tr>
+      </thead>
+      <tbody>
+        {% for b in backups %}
+        <tr>
+          <td class="mono">{{ b.id }}</td>
+          <td class="nowrap">{{ b.created_at|dt_short }}</td>
+          <td class="mono">{{ b.version or '—' }}{% if b.to_version %} → {{ b.to_version }}{% endif %}</td>
+          <td>{% if b.has_db %}<span class="badge status-new">código + BD</span>{% else %}<span class="badge">solo código</span>{% endif %}</td>
+          <td class="mono nowrap">{{ b.total_bytes|filesizeformat(true) }}</td>
+          <td class="nowrap backup-actions">
+            <form method="post" action="/admin/updates/restore" class="inline-form" data-confirm="¿Restaurar el CÓDIGO del backup {{ b.id }}? Se guardará antes una copia del estado actual y se reiniciará la consola.">
+              <input type="hidden" name="backup_id" value="{{ b.id }}">
+              <input type="hidden" name="restore_db" value="">
+              <button class="btn btn-sm" type="submit" {{ 'disabled' if running }}>Restaurar código</button>
+            </form>
+            {% if b.has_db %}
+            <form method="post" action="/admin/updates/restore" class="inline-form" data-confirm="¿Restaurar CÓDIGO + BASE DE DATOS del backup {{ b.id }}? Se perderán los cambios posteriores (usuarios, campañas, IoCs). Se guardará antes una copia del estado actual.">
+              <input type="hidden" name="backup_id" value="{{ b.id }}">
+              <input type="hidden" name="restore_db" value="1">
+              <button class="btn btn-sm btn-danger" type="submit" {{ 'disabled' if running }}>Restaurar código + BD</button>
+            </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="muted small">Se conservan las {{ keep_backups }} copias más recientes. Restaurar la BD sustituye la base SQLite por la del backup (los eventos ya ingeridos en ClickHouse no se tocan).</p>
+  {% else %}
+  <p class="empty">Todavía no hay copias de seguridad. Se crea una automáticamente antes de cada actualización o restauración.</p>
+  {% endif %}
+</section>
+
+{% if history %}
+<section class="card">
+  <h2>Historial reciente</h2>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Terminada (UTC)</th><th>Acción</th><th>Versión</th><th>Resultado</th><th>Backup</th><th>Detalle</th></tr></thead>
+      <tbody>
+        {% for h in history %}
+        <tr>
+          <td class="nowrap">{{ h.finished_at|dt_short }}</td>
+          <td>{{ h.action or '—' }}</td>
+          <td class="mono">{{ h.from_version or '—' }}{% if h.to_version %} → {{ h.to_version }}{% endif %}</td>
+          <td><span class="badge state-badge {{ UPDATE_STATE_CSS.get(h.state, 'u-idle') }}">{{ UPDATE_STATE_LABELS.get(h.state, h.state) }}</span></td>
+          <td class="mono">{{ h.backup_id or '—' }}</td>
+          <td class="small">{{ h.message or '' }}{% if h.error %} <span class="muted">· {{ h.error }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script src="/static/updates.js" defer></script>
+{% endblock %}
