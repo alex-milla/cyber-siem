@@ -1,0 +1,12 @@
+[Unit]
+Description=SIEM-LXC copia de seguridad diaria de SQLite (data/backups/db)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/venv/bin/python -m app.backup
+TimeoutStartSec=10min
+Nice=10
+UMask=0077

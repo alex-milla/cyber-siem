@@ -4,13 +4,17 @@ After=network.target clickhouse-server.service
 
 [Service]
 WorkingDirectory=__APP_DIR__
+# La consola es solo para LAN/Tailscale: nunca publicar el puerto en internet.
+# Valores por defecto (se pueden sobrescribir en .env): WEB_HOST=0.0.0.0 WEB_PORT=8000.
+# Para escuchar solo en una IP concreta del LXC: WEB_HOST=10.0.0.x en /opt/siem/.env
+Environment=WEB_HOST=0.0.0.0
+Environment=WEB_PORT=8000
 EnvironmentFile=__APP_DIR__/.env
-# La consola es solo para LAN/Tailscale: no publicar el puerto 8000 en internet.
-# Para escuchar solo en una IP concreta del LXC cambia --host por esa IP.
-ExecStart=__APP_DIR__/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+ExecStart=__APP_DIR__/venv/bin/uvicorn app.main:app --host ${WEB_HOST} --port ${WEB_PORT}
 Restart=on-failure
 RestartSec=3
 User=root
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

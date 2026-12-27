@@ -7,6 +7,8 @@ import logging
 import os
 import re
 import subprocess
+import threading
+import time
 from datetime import date, timedelta
 from typing import Any
 from urllib.parse import urlencode
@@ -51,6 +53,44 @@ USER_OK_MESSAGES = {
     "password": "Contraseña actualizada.",
 }
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+
+# Freno a la fuerza bruta en el login: tras LOGIN_MAX_FAILURES fallos para
+# (IP, usuario) en LOGIN_LOCK_SECONDS, se responde 429 durante ese periodo.
+LOGIN_MAX_FAILURES = 5
+LOGIN_LOCK_SECONDS = 300
+_LOGIN_FAILURES: dict[tuple[str, str], list[float]] = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def reset_login_throttle() -> None:
+    """Limpia el contador de intentos fallidos (tests / mantenimiento)."""
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.clear()
+
+
+def _login_key(request: Request, username: str) -> tuple[str, str]:
+    host = request.client.host if request.client else "?"
+    return (str(host), (username or "").strip().lower())
+
+
+def _login_is_locked(key: tuple[str, str], now: float) -> bool:
+    with _LOGIN_LOCK:
+        recent = [t for t in _LOGIN_FAILURES.get(key, []) if now - t < LOGIN_LOCK_SECONDS]
+        if recent:
+            _LOGIN_FAILURES[key] = recent
+        else:
+            _LOGIN_FAILURES.pop(key, None)
+        return len(recent) >= LOGIN_MAX_FAILURES
+
+
+def _login_record_failure(key: tuple[str, str], now: float) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.setdefault(key, []).append(now)
+
+
+def _login_clear(key: tuple[str, str]) -> None:
+    with _LOGIN_LOCK:
+        _LOGIN_FAILURES.pop(key, None)
 
 
 # --------------------------------------------------------------------------- helpers
@@ -130,8 +170,22 @@ def login_submit(
     session: Session = Depends(get_db),
 ):
     username = username.strip()
+    key = _login_key(request, username)
+    now = time.monotonic()
+    if _login_is_locked(key, now):
+        return render(
+            request,
+            "login.html",
+            {
+                "error": "Demasiados intentos fallidos. Espera unos minutos antes de volver a intentarlo.",
+                "next": _safe_next(next),
+                "username": username,
+            },
+            status_code=429,
+        )
     user = session.exec(select(User).where(User.username == username)).first()
     if user is None or not verify_password(user, password):
+        _login_record_failure(key, now)
         return render(
             request,
             "login.html",
@@ -142,6 +196,7 @@ def login_submit(
             },
             status_code=401,
         )
+    _login_clear(key)
     response = RedirectResponse(_safe_next(next), status_code=303)
     response.set_cookie(
         COOKIE_NAME,

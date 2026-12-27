@@ -2,7 +2,7 @@
 
 Mini SIEM self-hosted para vigilar los eventos de firewall y el tráfico de varios dominios de Cloudflare (multi-tenant), con detección de campañas, análisis asistido por IA e informes.
 
-> Estado actual: **v0.0.0.3** (+ Fases 3, 4 y 5 en `main`, sin release todavía) — fases 1 (ingesta), 2 (consola v1 + actualizador), 3 (detección), 4 (análisis con IA) y 5 (informes semanales MD/HTML/PDF) implementadas. Validación/hardening en fase posterior (ver `md/estado.md`).
+> Estado actual: **v0.0.0.4** — fases 1 (ingesta), 2 (consola v1 + actualizador), 3 (detección), 4 (análisis con IA), 5 (informes semanales MD/HTML/PDF) y 6 (hardening: CSRF por Origin, freno de fuerza bruta en login, copia diaria de SQLite, UMask, cabeceras) implementadas. Queda la validación con infraestructura real en el LXC (ver `md/estado.md`).
 
 ## Estructura
 
@@ -22,7 +22,7 @@ source/
   ai/                    # capa IA: schemas.py (Pydantic), client.py, sanitizer.py, router.py (fallback + análisis)
   reports/               # informe semanal: weekly.py (datos, MD/HTML/PDF) y templates/weekly.{md,html}.j2; salida en reports/out/ (ignorada por git)
   app/                   # consola web FastAPI (Jinja2 + HTMX + ECharts, vendorizados) + actualizador
-  deploy/                # unidades systemd (siem-web, siem-poller, siem-detect, siem-report, siem-update)
+  deploy/                # unidades systemd (siem-web, siem-poller, siem-detect, siem-report, siem-backup, siem-update)
   tests/                 # pytest (sin red ni systemd reales)
 ```
 
@@ -56,6 +56,7 @@ python -m detection.engine                    # feeds IoC + reglas + campañas (
 python -m ai.router --analyze CMP_ID          # análisis IA de una campaña (config/ai.yaml + claves del .env)
 python -m ai.router --triage                  # priorización IA de las campañas en estado new
 python -m reports.weekly                      # informe semanal (última semana completa) en reports/out/
+python -m app.backup                          # copia de seguridad diaria de SQLite (data/backups/db/)
 python -m app.create_admin --username admin   # crea/actualiza usuario (pide contraseña)
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 python -m pytest -q
@@ -79,8 +80,12 @@ systemctl start siem-poller.service
 
 ## Seguridad
 
-- Los secretos (`CF_API_TOKEN`, `APP_SECRET_KEY`, `CH_PASSWORD`) viven solo en `.env` / variables de entorno; `env/` está ignorado por git y nunca se versiona.
-- La consola incluye cabeceras de seguridad (CSP, `X-Frame-Options: DENY`, `nosniff`), protección anti open-redirect en el login y validación de todas las entradas. Ver límites conocidos (CSRF por `SameSite=Lax`, sin HTTPS propio) en `md/estado.md`.
+- Los secretos (`CF_API_TOKEN`, `APP_SECRET_KEY`, `CH_PASSWORD`, claves IA) viven solo en `.env` / variables de entorno; `env/` está ignorado por git y nunca se versiona. `APP_SECRET_KEY` debe tener al menos 16 caracteres (el instalador genera 32 bytes en hex).
+- Sesiones con cookie firmada `HttpOnly; SameSite=Lax` (opcional `COOKIE_SECURE=1` tras HTTPS), contraseñas bcrypt, `next` anti open-redirect, freno de fuerza bruta en el login (5 fallos por IP+usuario → 429 durante 5 min).
+- CSRF: `SameSite=Lax` + comprobación de `Origin`/`Sec-Fetch-Site` en todo POST/PUT/PATCH/DELETE (si el navegador manda un origen ajeno se rechaza con 403, también en `/api`).
+- Cabeceras: CSP (`script-src 'self' 'unsafe-eval'` por htmx), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `Cache-Control: no-store` fuera de `/static`.
+- Hardening del LXC: unidades systemd con `UMask=0077`; `data/` con permisos 700; `.env` 600; ClickHouse solo en `127.0.0.1` con usuario dedicado `siem`; copia diaria de SQLite (`siem-backup.timer`, 03:30) en `data/backups/db/` con `integrity_check` y retención de 14; escucha de la consola configurable con `WEB_HOST`/`WEB_PORT` en `.env` (por defecto `0.0.0.0:8000`: solo LAN/Tailscale, nunca internet; pon `WEB_HOST=10.0.0.x` para restringir a la IP del LXC).
+- Checklist operativa de la spec (§13 y §16) y su estado (hecho en código / pendiente de validar en el LXC) en `md/estado.md`.
 
 ## Fases
 
@@ -90,5 +95,5 @@ systemctl start siem-poller.service
 | 2. Consola v1 | Hecha, con actualizador desde la GUI, backups/restauración y página Sistema (91 tests) |
 | 3. Detección (reglas, correlación, feeds) | Hecha en `main` (sin release): 36 tests nuevos, 127 en total; pendiente de estrenar en el LXC con ClickHouse real |
 | 4. Análisis con IA | Hecha en `main` (sin release): 26 tests nuevos, 153 en total; pendiente de probar contra los proveedores reales (Unsloth/Mistral) en el LXC |
-| 5. Informes | Hecha en `main` (sin release): 13 tests nuevos, 166 en total; PDF con weasyprint pendiente de validar en el LXC |
-| 6. Validación / hardening | Pendiente |
+| 5. Informes | Hecha: 13 tests nuevos; PDF con weasyprint pendiente de validar en el LXC |
+| 6. Validación / hardening | Hecho en código: CSRF por Origin, throttle de login, `APP_SECRET_KEY` mínima, `Cache-Control: no-store`, `Permissions-Policy`, `UMask=0077`, copia diaria de SQLite (`siem-backup.timer`), `WEB_HOST`/`WEB_PORT` configurables; 6 tests nuevos (172 en total). Pendiente la validación con infraestructura real (LXC limpio, ClickHouse, proveedores IA, weasyprint, actualizador GUI) |

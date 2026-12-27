@@ -58,6 +58,7 @@ fi
 
 echo "[4/10] Copiando proyecto a $APP_DIR..."
 mkdir -p "$APP_DIR/data"
+chmod 700 "$APP_DIR/data"
 # Se copia todo menos .env (se preserva el del destino), datos, venv y cachés.
 tar -C "$SRC_DIR" \
   --exclude='./.env' --exclude='./.venv' --exclude='./venv' --exclude='./data' \

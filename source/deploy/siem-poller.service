@@ -10,6 +10,7 @@ EnvironmentFile=__APP_DIR__/.env
 ExecStart=__APP_DIR__/venv/bin/python -m ingest.cf_poller
 TimeoutStartSec=15min
 Nice=5
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

@@ -10,3 +10,4 @@ EnvironmentFile=__APP_DIR__/.env
 ExecStart=__APP_DIR__/venv/bin/python -m detection.engine
 TimeoutStartSec=30min
 Nice=10
+UMask=0077

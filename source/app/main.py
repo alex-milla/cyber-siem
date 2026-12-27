@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import os
 from contextlib import asynccontextmanager
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -33,6 +34,9 @@ CSP = (
     "form-action 'self'"
 )
 
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+MIN_SECRET_LENGTH = 16
+
 ERROR_TITLES = {
     400: "Solicitud no válida",
     401: "No autenticado",
@@ -47,7 +51,30 @@ def _resolve_secret(secret_key: str | None) -> str:
     secret = (secret_key or os.environ.get("APP_SECRET_KEY") or "").strip()
     if not secret or secret == "change_me":
         raise RuntimeError("APP_SECRET_KEY no configurado: define la variable de entorno o .env")
+    if len(secret) < MIN_SECRET_LENGTH:
+        raise RuntimeError(f"APP_SECRET_KEY demasiado corta (mínimo {MIN_SECRET_LENGTH} caracteres; usa `openssl rand -hex 32`)")
     return secret
+
+
+def _same_origin(request: Request) -> bool:
+    """Comprobación CSRF para peticiones que modifican estado.
+
+    Si el navegador envía Origin, debe coincidir con el Host de la petición
+    (o ser 'null' -> se rechaza). Si envía Sec-Fetch-Site=cross-site -> se
+    rechaza. Las herramientas sin cabeceras (curl, tests, CLI) no se bloquean:
+    la cookie de sesión ya es SameSite=Lax y no viaja en POST cross-site.
+    """
+    origin = request.headers.get("origin")
+    if origin is not None:
+        if origin.strip().lower() == "null":
+            return False
+        parsed = urlparse(origin.strip())
+        host = (request.headers.get("host") or "").strip().lower()
+        if not host or (parsed.netloc or "").lower() != host:
+            return False
+    if (request.headers.get("sec-fetch-site") or "").strip().lower() == "cross-site":
+        return False
+    return True
 
 
 def create_app(*, secret_key: str | None = None, init_database: bool = True) -> FastAPI:
@@ -69,11 +96,21 @@ def create_app(*, secret_key: str | None = None, init_database: bool = True) -> 
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
-        response = await call_next(request)
+        if request.method not in SAFE_METHODS and not _same_origin(request):
+            detail = "Origen no permitido (protección CSRF)"
+            if request.url.path.startswith("/api/"):
+                response = JSONResponse({"detail": detail}, status_code=403)
+            else:
+                response = Response(detail, status_code=403, media_type="text/plain; charset=utf-8")
+        else:
+            response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Content-Security-Policy", CSP)
+        if not request.url.path.startswith("/static"):
+            response.headers.setdefault("Cache-Control", "no-store")
         return response
 
     @app.exception_handler(StarletteHTTPException)

@@ -1,0 +1,11 @@
+[Unit]
+Description=Copia de seguridad diaria de SQLite SIEM-LXC (03:30)
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=siem-backup.service
+
+[Install]
+WantedBy=timers.target
