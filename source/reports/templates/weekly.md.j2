@@ -9,6 +9,12 @@ Generado el {{ generated_at }} · Ámbito: {{ scope_label }}
 - **Eventos de firewall:** {{ totals.threats }}
 - **Campañas detectadas:** {{ totals.campaigns }} ({{ totals.confirmed }} confirmadas)
 
+{% if ai_summary %}
+## Resumen ejecutivo (IA)
+
+{% if ai_summary.text %}{{ ai_summary.text }}
+{% else %}_Resumen IA no disponible ({{ ai_summary.error or 'proveedor no accesible' }})._{% endif %}
+{% endif %}
 ## Resumen por dominio
 
 | Dominio | Tenant | Requests | Bloqueos | IPs únicas | Eventos firewall | Campañas | Confirmadas |

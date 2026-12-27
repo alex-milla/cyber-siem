@@ -34,7 +34,10 @@
       <tbody>
         {% for c in campaigns %}
         <tr>
-          <td class="mono nowrap"><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
+          <td class="mono nowrap">
+            <a href="/campaigns/{{ c.id }}">{{ c.id }}</a>
+            {% if c.triage_priority %}<div><span class="badge prio-badge prio-{{ c.triage_priority }}" title="{{ c.triage_one_liner or 'Triaje IA' }}">P{{ c.triage_priority }}</span></div>{% endif %}
+          </td>
           <td class="nowrap">
             {% set meta = zone_meta.get(c.zone_id) %}
             <span class="dom"><span class="dom-dot {{ meta.color if meta else '' }}"></span><strong>{{ meta.domain if meta else c.zone_id }}</strong></span>

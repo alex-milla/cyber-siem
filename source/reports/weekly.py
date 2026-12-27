@@ -92,8 +92,106 @@ LIMIT 5 BY zone_id
 """
 
 
+AI_SUMMARY_TASK = "resumen_informe"
+AI_SUMMARY_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás un JSON con los
+datos agregados de la semana de un SIEM (totales, dominios, top ASN/paths y
+campañas confirmadas con su análisis). Redacta el resumen ejecutivo del informe
+semanal:
+
+- Entre 3 y 5 viñetas en español, claras y concretas (máximo ~180 palabras).
+- Usa SOLO los datos del JSON; no inventes cifras ni hechos.
+- Destaca volumen/bloqueos, dominios más afectados, campañas confirmadas y su
+  veredicto, y riesgos o acciones si los datos lo justifican. Si no hay campañas
+  confirmadas o faltan datos, dilo.
+- Formato Markdown básico: viñetas, **negrita** y `código`. Sin tablas ni
+  encabezados propios."""
+
+
 class ReportError(RuntimeError):
     """No se puede generar el informe (fechas, ámbito, ClickHouse...)."""
+
+
+def _default_ai_summary_enabled() -> bool:
+    """Resumen IA activado salvo SIEM_REPORTS_AI=0 o reports.ai_summary=false en config.yaml."""
+    raw = (os.environ.get("SIEM_REPORTS_AI") or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    try:
+        from config_loader import load_config
+
+        cfg = load_config()
+        return bool(((cfg.get("reports") or {}).get("ai_summary", True)))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _build_ai_input(week_start: date, week_end: date, data: dict[str, Any], scope_label: str) -> dict[str, Any]:
+    return {
+        "periodo": f"{week_start.isoformat()} a {week_end.isoformat()} UTC",
+        "ambito": scope_label,
+        "totales": data["totals"],
+        "dominios": [
+            {
+                "dominio": z["domain"],
+                "tenant": z["tenant"],
+                "peticiones": z["requests"],
+                "bloqueos": z["blocked"],
+                "ips_unicas": z["unique_ips"],
+                "eventos_firewall": z["threats"],
+                "campanas": z["campaigns"],
+                "confirmadas": z["confirmed"],
+                "top_asn": z["top_asns"][:3],
+                "top_paths": [p["path"] for p in z["top_paths"][:3]],
+            }
+            for z in data["zones"]
+        ],
+        "campanas_confirmadas": [
+            {
+                "id": c["id"],
+                "dominio": c["zone"],
+                "severidad": c["severity"],
+                "eventos": c["event_count"],
+                "regla": c["rule_name"],
+                "veredicto": (c["analysis"] or {}).get("verdict"),
+                "confianza": (c["analysis"] or {}).get("confidence"),
+                "riesgo_fp": (c["analysis"] or {}).get("false_positive_risk"),
+                "mitre": (c["analysis"] or {}).get("mitre_attack", []),
+            }
+            for c in data["confirmed_campaigns"]
+        ],
+    }
+
+
+def run_ai_summary(
+    week_start: date,
+    week_end: date,
+    data: dict[str, Any],
+    *,
+    scope_label: str = "",
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resumen ejecutivo IA del informe (tarea `resumen_informe`). Nunca lanza: si falla devuelve error."""
+    payload = json.dumps(_build_ai_input(week_start, week_end, data, scope_label), ensure_ascii=False)
+    try:
+        from ai import router as ai_router
+
+        result = ai_router.run_text_task(AI_SUMMARY_TASK, AI_SUMMARY_SYSTEM_PROMPT, payload, config=config)
+        text = str(result["text"])
+        html: Any = ""
+        try:
+            from markupsafe import Markup
+
+            from app.templating import render_markdown_safe
+
+            html = Markup(str(render_markdown_safe(text)))
+        except Exception:  # pragma: no cover
+            html = ""
+        return {"text": text, "html": html, "provider": result["provider"], "model": result["model"], "error": None}
+    except Exception as exc:  # noqa: BLE001 - el informe se genera igual sin resumen IA
+        logger.warning("informe semanal: resumen IA no disponible: %s", exc)
+        return {"text": "", "html": "", "provider": None, "model": None, "error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
 # --------------------------------------------------------------------------- rutas / nombres
@@ -367,8 +465,14 @@ def generate_weekly_report(
     ch: Any = None,
     out_dir: Path | str | None = None,
     now: datetime | None = None,
+    ai_summary: bool | None = None,
 ) -> dict[str, Any]:
-    """Genera el informe (MD + HTML + PDF si weasyprint está) y devuelve sus rutas."""
+    """Genera el informe (MD + HTML + PDF si weasyprint está) y devuelve sus rutas.
+
+    `ai_summary`: True/False fuerza o desactiva el resumen ejecutivo con IA;
+    None usa `SIEM_REPORTS_AI` o `reports.ai_summary` de config.yaml (def. True).
+    Un fallo de la IA nunca impide generar el informe.
+    """
     from app.db import get_sqlite_session
 
     if week_start is None or week_end is None:
@@ -403,6 +507,11 @@ def generate_weekly_report(
         label = "todos los dominios" if zone_count else "sin dominios"
     else:
         label = scope_label.strip() or f"ámbito restringido ({zone_count} dominio{'s' if zone_count != 1 else ''})"
+    use_ai = _default_ai_summary_enabled() if ai_summary is None else bool(ai_summary)
+    ai_result: dict[str, Any] | None = None
+    if use_ai:
+        ai_result = run_ai_summary(week_start, week_end, data, scope_label=label)
+
     context = {
         "week_start": week_start.isoformat(),
         "week_end": week_end.isoformat(),
@@ -412,6 +521,7 @@ def generate_weekly_report(
         "totals": data["totals"],
         "campaigns": data["confirmed_campaigns"],
         "report_base": base,
+        "ai_summary": ai_result,
     }
     md_text, html_text = _render_templates(context)
 
@@ -444,6 +554,16 @@ def generate_weekly_report(
             "pdf": str(pdf_path) if pdf_path is not None else None,
         },
         "pdf_error": pdf_error,
+        "ai_summary": (
+            {
+                "ok": bool(ai_result.get("text")),
+                "provider": ai_result.get("provider"),
+                "model": ai_result.get("model"),
+                "error": ai_result.get("error"),
+            }
+            if ai_result is not None
+            else None
+        ),
     }
 
 
@@ -514,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Genera el informe semanal SIEM-LXC (Markdown/HTML/PDF)")
     parser.add_argument("--start", default=None, help="Fecha inicio AAAA-MM-DD (UTC)")
     parser.add_argument("--end", default=None, help="Fecha fin AAAA-MM-DD (UTC), inclusive")
+    parser.add_argument("--no-ai", action="store_true", help="No incluir el resumen ejecutivo con IA")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -541,7 +662,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         with get_sqlite_session() as session:
-            result = generate_weekly_report(ws, we, session=session, ch=ch)
+            result = generate_weekly_report(ws, we, session=session, ch=ch, ai_summary=False if args.no_ai else None)
     except ReportError as exc:
         logger.error("Informe fallido: %s", exc)
         return 1

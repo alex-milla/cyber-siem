@@ -29,7 +29,7 @@ from app.auth import (
     verify_password,
 )
 from app.deps import get_ch, get_db
-from app.models import AiAnalysis, Campaign, Ioc, PollState, Tenant, User
+from app.models import AiAnalysis, AiQuery, Campaign, Ioc, PollState, Tenant, User
 from app.scope import Scope, resolve_scope
 from app.templating import IOC_SOURCES, IOC_TYPES, render
 from app.timeutils import iso_z, utcnow
@@ -825,6 +825,110 @@ def users_delete(
     session.delete(target)
     session.commit()
     return RedirectResponse("/admin/users?ok=deleted", status_code=303)
+
+
+# --------------------------------------------------------------------------- consultas IA (lenguaje natural)
+
+ASK_OK_MESSAGES = {
+    "answered": "Consulta respondida.",
+}
+ASK_HISTORY_LIMIT = 20
+
+
+def _ask_history(session: Session, user: User) -> list[AiQuery]:
+    return list(
+        session.exec(
+            select(AiQuery)
+            .where(AiQuery.user_id == user.id)
+            .order_by(AiQuery.created_at.desc(), AiQuery.id.desc())
+            .limit(ASK_HISTORY_LIMIT)
+        ).all()
+    )
+
+
+def _ask_page(
+    request: Request,
+    session: Session,
+    user: User,
+    scope: Scope,
+    *,
+    error: str | None = None,
+    ok: str = "",
+    question: str = "",
+    status_code: int = 200,
+):
+    from ai import router as ai_router
+
+    return render(
+        request,
+        "ask.html",
+        {
+            "user": user,
+            "scope": scope,
+            "error": error,
+            "message": ASK_OK_MESSAGES.get(ok),
+            "question": question,
+            "history": _ask_history(session, user),
+            "max_length": ai_router.MAX_QUESTION_LENGTH,
+        },
+        status_code=status_code,
+    )
+
+
+@router.get("/consultas")
+def ask_page(
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    ok: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    scope = _scope(session, user, tenant, zone)
+    return _ask_page(request, session, user, scope, ok=ok)
+
+
+@router.post("/consultas")
+def ask_submit(
+    request: Request,
+    question: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    scope = _scope(session, user, tenant, zone)
+    from ai import router as ai_router
+
+    raw_question = (question or "").strip()
+    if not raw_question:
+        return _ask_page(request, session, user, scope, error="Escribe una pregunta.", question=raw_question, status_code=400)
+    if len(raw_question) > ai_router.MAX_QUESTION_LENGTH:
+        return _ask_page(
+            request, session, user, scope,
+            error=f"La pregunta es demasiado larga (máximo {ai_router.MAX_QUESTION_LENGTH} caracteres).",
+            question=raw_question, status_code=400,
+        )
+    if not scope.zone_ids:
+        return _ask_page(request, session, user, scope, error="No hay dominios visibles en tu ámbito.", question=raw_question, status_code=400)
+    if ch is None:
+        return _ask_page(
+            request, session, user, scope,
+            error="ClickHouse no disponible: no se pueden consultar los datos para responder.",
+            question=raw_question, status_code=503,
+        )
+    try:
+        ai_router.ask_question(raw_question, user=user, session=session, ch=ch, zone_ids=scope.zone_ids)
+    except ai_router.QuestionError as exc:
+        return _ask_page(request, session, user, scope, error=str(exc), question=raw_question, status_code=400)
+    except ai_router.AiError as exc:
+        logger.warning("ask_submit: %s", exc)
+        return _ask_page(
+            request, session, user, scope,
+            error=f"No se pudo responder la consulta: {exc}", question=raw_question, status_code=502,
+        )
+    return RedirectResponse("/consultas" + scope.qs(ok="answered"), status_code=303)
 
 
 # --------------------------------------------------------------------------- informes (semanal MD/HTML/PDF)

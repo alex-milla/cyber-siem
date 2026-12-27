@@ -189,6 +189,7 @@ def build_web_env(tmp_path, monkeypatch) -> WebEnv:
     monkeypatch.setenv("SIEM_SYSINFO_BASE_DIR", str(tmp_path))
     monkeypatch.setenv("SIEM_UPDATER_BASE_DIR", str(tmp_path / "updater-base"))
     monkeypatch.setenv("SIEM_REPORTS_OUT", str(tmp_path / "reports-out"))
+    monkeypatch.setenv("SIEM_REPORTS_AI", "0")  # informes sin resumen IA salvo test explícito
     (tmp_path / "updater-base").mkdir(parents=True, exist_ok=True)
     engine = get_engine(tmp_path / "web-test.db")
     init_db(engine)

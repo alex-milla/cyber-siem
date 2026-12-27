@@ -97,6 +97,12 @@ def make_session(tmp_path):
     return Session(eng)
 
 
+@pytest.fixture(autouse=True)
+def _sin_ia_por_defecto(monkeypatch):
+    # Los tests de generación no deben llamar a proveedores IA salvo que se pida
+    monkeypatch.setenv("SIEM_REPORTS_AI", "0")
+
+
 @pytest.fixture
 def no_weasyprint(monkeypatch):
     monkeypatch.setitem(sys.modules, "weasyprint", None)  # import weasyprint -> ImportError

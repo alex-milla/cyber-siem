@@ -12,6 +12,10 @@ función de migración con el siguiente número:
 Se ejecutan en orden, cada una dentro de una transacción, y actualizan
 `PRAGMA user_version`. Ejecutar como script (`python -m app.migrations`) las
 aplica sobre la BD configurada (SQLITE_PATH o data/siem.db).
+
+Historial:
+  1. Campaign: rule_id, rule_name, selector, dedupe_key (+ índice único), created_at
+  2. Campaign: triage_priority, triage_one_liner, triaged_at; tabla aiquery
 """
 from __future__ import annotations
 
@@ -50,9 +54,34 @@ def _m001_campaign_detection(conn: Any) -> None:
     )
 
 
+def _m002_ai_tasks(conn: Any) -> None:
+    """IA (consulta ad-hoc + triaje): tabla `aiquery` y columnas de triaje en `campaign`.
+
+    Idempotente: en una BD nueva `create_all` ya crea tabla y columnas.
+    """
+    existing = _columns(conn, "campaign")
+    for column in ("triage_priority", "triage_one_liner", "triaged_at"):
+        if column not in existing:
+            sql_type = "INTEGER" if column == "triage_priority" else ("DATETIME" if column == "triaged_at" else "TEXT")
+            conn.exec_driver_sql(f"ALTER TABLE campaign ADD COLUMN {column} {sql_type}")
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS aiquery ("
+        "id INTEGER PRIMARY KEY, "
+        "user_id INTEGER NOT NULL, "
+        "username VARCHAR NOT NULL DEFAULT '', "
+        "question VARCHAR NOT NULL, "
+        "answer VARCHAR NOT NULL, "
+        "provider VARCHAR NOT NULL DEFAULT '', "
+        "model VARCHAR NOT NULL DEFAULT '', "
+        "created_at DATETIME NOT NULL)"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_aiquery_user_id ON aiquery (user_id)")
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
+    (2, _m002_ai_tasks),
 ]
 
 

@@ -34,6 +34,8 @@
   .narrative h3, .narrative h4, .narrative h5, .narrative h6 { font-size: 10pt; margin: 2mm 0 1mm; }
   .narrative code { font-family: "DejaVu Sans Mono", Consolas, monospace; background: #eef3f8; padding: 0 0.8mm; border-radius: 1mm; font-size: 9pt; }
   .empty { color: #5b6b7c; font-style: italic; }
+  .summary-ai { background: #f7fafc; border: 1px solid #c9d5e1; border-left: 3px solid #0ea5e9; border-radius: 2mm; padding: 2.5mm 3.5mm; margin: 0 0 3mm; }
+  .summary-ai p { margin: 1mm 0; }
   footer { margin-top: 8mm; padding-top: 2mm; border-top: 0.5px solid #c9d5e1; color: #5b6b7c; font-size: 8pt; }
 </style>
 </head>
@@ -48,6 +50,15 @@
   <div class="card"><div class="label">Campañas</div><div class="value">{{ totals.campaigns }}</div></div>
   <div class="card"><div class="label">Confirmadas</div><div class="value">{{ totals.confirmed }}</div></div>
 </div>
+
+{% if ai_summary %}
+<h2>Resumen ejecutivo (IA)</h2>
+{% if ai_summary.text %}
+<div class="narrative summary-ai">{{ ai_summary.html }}</div>
+{% else %}
+<p class="empty">Resumen IA no disponible ({{ ai_summary.error or 'proveedor no accesible' }}).</p>
+{% endif %}
+{% endif %}
 
 <h2>Resumen por dominio</h2>
 <table>

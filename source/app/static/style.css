@@ -318,6 +318,19 @@ table.data tfoot td { border-top: 1px solid var(--border); padding: .45rem .55re
 .ai-form { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--border-soft); }
 .report-links { display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
 
+/* consultas IA y triaje */
+.ask-form textarea { width: 100%; }
+.ask-actions { margin-top: .6rem; }
+.ask-item { border-top: 1px solid var(--border-soft); padding: .75rem 0; }
+.ask-item:first-of-type { border-top: 0; padding-top: 0; }
+.ask-item header { display: flex; justify-content: space-between; gap: .75rem; flex-wrap: wrap; margin-bottom: .4rem; }
+.prio-badge { font-family: var(--mono); }
+.prio-1 { color: #fca5a5; border-color: rgba(239, 68, 68, .65); background: rgba(239, 68, 68, .16); }
+.prio-2 { color: #fdba74; border-color: rgba(249, 115, 22, .6); background: rgba(249, 115, 22, .14); }
+.prio-3 { color: #fde68a; border-color: rgba(245, 158, 11, .5); background: rgba(245, 158, 11, .1); }
+.prio-4 { color: #cbd5e1; border-color: rgba(148, 163, 184, .5); background: rgba(148, 163, 184, .12); }
+.prio-5 { color: var(--muted); }
+
 /* htmx */
 .htmx-indicator { display: none; }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { display: inline; }

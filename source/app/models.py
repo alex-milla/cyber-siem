@@ -43,6 +43,10 @@ class Campaign(SQLModel, table=True):
     selector: str | None = None  # JSON: {"version":1,"rules":[...]}
     dedupe_key: str | None = None  # índice único creado por la migración 1
     created_at: datetime | None = None
+    # Fase IA (migración 2): triaje diario (prioridad 1-5 y resumen de una línea)
+    triage_priority: int | None = None
+    triage_one_liner: str | None = None
+    triaged_at: datetime | None = None
 
 
 class AiAnalysis(SQLModel, table=True):
@@ -53,6 +57,19 @@ class AiAnalysis(SQLModel, table=True):
     verdict: str
     confidence: float
     payload: str  # JSON completo validado
+    created_at: datetime
+
+
+class AiQuery(SQLModel, table=True):
+    """Consulta ad-hoc en lenguaje natural respondida por la IA (historial por usuario)."""
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: int = Field(index=True)
+    username: str = ""
+    question: str
+    answer: str
+    provider: str = ""
+    model: str = ""
     created_at: datetime
 
 

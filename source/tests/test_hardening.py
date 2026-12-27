@@ -187,11 +187,13 @@ def test_unidades_systemd_endurecidas():
     services = sorted(deploy.glob("*.service"))
     names = {p.name for p in services}
     assert {
-        "siem-web.service", "siem-poller.service", "siem-detect.service",
+        "siem-web.service", "siem-poller.service", "siem-detect.service", "siem-triage.service",
         "siem-report.service", "siem-update.service", "siem-backup.service",
     } <= names
     timers = {p.name for p in deploy.glob("*.timer")}
-    assert {"siem-poller.timer", "siem-detect.timer", "siem-report.timer", "siem-backup.timer"} <= timers
+    assert {"siem-poller.timer", "siem-detect.timer", "siem-triage.timer", "siem-report.timer", "siem-backup.timer"} <= timers
+    triage_service = (deploy / "siem-triage.service").read_text(encoding="utf-8")
+    assert "-m ai.router --triage --save" in triage_service
     for p in services:
         text = p.read_text(encoding="utf-8")
         assert "UMask=0077" in text, p.name

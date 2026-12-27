@@ -1,0 +1,11 @@
+[Unit]
+Description=Triaje IA diario de campañas SIEM-LXC (06:15, tras la detección)
+
+[Timer]
+OnCalendar=*-*-* 06:15:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=siem-triage.service
+
+[Install]
+WantedBy=timers.target

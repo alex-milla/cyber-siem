@@ -26,6 +26,10 @@
       {% endif %}
       <dt>Estado</dt><dd><span class="badge {{ STATUS_CSS.get(campaign.status, '') }}">{{ STATUS_LABELS.get(campaign.status, campaign.status) }}</span></dd>
       <dt>Severidad</dt><dd>{% if campaign.severity %}<span class="badge {{ SEVERITY_CSS.get(campaign.severity, '') }}">{{ SEVERITY_LABELS.get(campaign.severity, campaign.severity) }}</span>{% else %}—{% endif %}</dd>
+      {% if campaign.triage_priority %}
+      <dt>Triaje IA</dt>
+      <dd><span class="badge prio-badge prio-{{ campaign.triage_priority }}">P{{ campaign.triage_priority }}</span> {{ campaign.triage_one_liner or '' }}{% if campaign.triaged_at %} <span class="small muted">· {{ campaign.triaged_at|dt_short }}</span>{% endif %}</dd>
+      {% endif %}
     </dl>
     {% if can_edit %}
     <div class="status-actions">

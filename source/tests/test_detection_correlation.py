@@ -366,10 +366,14 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
     assert "dedupe_key" not in cols
 
     applied = migrations.apply_migrations(eng)
-    assert applied == [1]
-    assert migrations.schema_version(eng) == 1
+    assert applied == [1, 2]
+    assert migrations.schema_version(eng) == 2
     cols = {c["name"] for c in inspect(eng).get_columns("campaign")}
-    assert {"rule_id", "rule_name", "selector", "dedupe_key", "created_at"} <= cols
+    assert {
+        "rule_id", "rule_name", "selector", "dedupe_key", "created_at",
+        "triage_priority", "triage_one_liner", "triaged_at",
+    } <= cols
+    assert "aiquery" in set(inspect(eng).get_table_names())
     # Los datos existentes se conservan y las columnas nuevas quedan a NULL
     with eng.connect() as conn:
         row = conn.exec_driver_sql("SELECT id, event_count, dedupe_key FROM campaign").one()
@@ -393,8 +397,8 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
 def test_ensure_schema_en_bd_nueva_aplica_migracion_y_crea_indice_unico(tmp_path):
     eng = create_engine(f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}")
     applied = migrations.ensure_schema(eng)
-    assert applied == [1]
-    assert migrations.schema_version(eng) == 1
+    assert applied == [1, 2]
+    assert migrations.schema_version(eng) == 2
     indexes = {idx["name"]: idx for idx in inspect(eng).get_indexes("campaign")}
     assert "ix_campaign_dedupe_key" in indexes and indexes["ix_campaign_dedupe_key"]["unique"]
     assert migrations.ensure_schema(eng) == []

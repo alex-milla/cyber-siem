@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Consultas IA{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Consultas IA</h1>
+    <p class="muted">Pregunta en lenguaje natural sobre los datos de tu ámbito (últimos 7 días: agregados por dominio, top IPs/ASN/paths/UA, campañas recientes e IoCs). La IA responde solo con ese resumen; puede tardar según el modelo.</p>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Nueva consulta</h2>
+  <form method="post" action="/consultas" class="ask-form">
+    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <label>Pregunta
+      <textarea name="question" maxlength="{{ max_length }}" rows="3" required placeholder="Ej.: ¿Qué dominio ha recibido más intentos de fuerza bruta esta semana?">{{ question }}</textarea>
+    </label>
+    <div class="filter-actions ask-actions">
+      <button class="btn btn-primary" type="submit">Preguntar a la IA</button>
+      <span class="muted small">
+        Ámbito actual: <strong>{% if scope.selected_zone %}{{ scope.selected_zone.domain }}{% elif scope.selected_tenant %}{{ scope.selected_tenant.name }}{% else %}todos los dominios{% endif %}</strong>
+        · máximo {{ max_length }} caracteres
+      </span>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Historial ({{ history|length }})</h2>
+  {% for q in history %}
+  <article class="ask-item">
+    <header>
+      <strong>{{ q.question }}</strong>
+      <span class="muted small">{{ q.created_at|dt_short }} · {{ q.provider }}/{{ q.model }}</span>
+    </header>
+    <div class="narrative">{{ q.answer|md }}</div>
+  </article>
+  {% else %}
+  <p class="empty">Todavía no has hecho consultas. Escribe una pregunta arriba y pulsa «Preguntar a la IA».</p>
+  {% endfor %}
+</section>
+{% endblock %}

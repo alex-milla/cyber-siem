@@ -22,3 +22,6 @@ detection:
     exclude_ips: []                  # ej. ["203.0.113.10"]  (IP del origin)
     exclude_ua_regex: []             # ej. ["(?i)wordpress/.*cron"]  (UA legítimo de wp-cron)
     exclude_paths: []                # ej. ["/wp-cron.php"]
+
+reports:
+  ai_summary: true                   # resumen ejecutivo con IA (tarea resumen_informe) en el informe semanal
