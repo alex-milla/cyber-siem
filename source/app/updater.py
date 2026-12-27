@@ -60,11 +60,11 @@ TERMINAL_STATES = ("success", "failed", "rolled_back")
 PROTECTED_NAMES = (".env", "data", "venv", ".venv", ".git", ".scratch")
 
 BACKUP_ITEMS = [
-    "app", "ingest", "deploy", "sql", "config", "tests",
+    "app", "ingest", "detection", "deploy", "sql", "config", "tests",
     "requirements.txt", "requirements-dev.txt", "pytest.ini",
     "install.sh", "VERSION", "README.md", "config_loader.py", ".env.example",
 ]
-REPLACE_DIRS = ("app", "ingest", "tests")
+REPLACE_DIRS = ("app", "ingest", "detection", "tests")
 
 Unit = Callable[..., subprocess.CompletedProcess]
 
@@ -833,11 +833,22 @@ class Updater:
 
     # -- operaciones de sistema --------------------------------------------
 
+    def _enable_timers(self) -> None:
+        """Habilita los timers de `deploy/` (p. ej. si una versión nueva añade uno)."""
+        deploy = self.paths.base_dir / "deploy"
+        timers = sorted(p.name for p in deploy.glob("*.timer")) if deploy.is_dir() else []
+        if not timers:
+            return
+        res = self._run(["systemctl", "enable", "--now", *timers], timeout=60)
+        if not self._ok(res):
+            self.log("Aviso: no se pudieron habilitar los timers: " + ", ".join(timers), logging.WARNING)
+
     def _render_units(self) -> None:
         units = render_systemd_units(self.paths.base_dir, self.systemd_dir)
         if units:
             self.log("Unidades systemd actualizadas: " + ", ".join(units))
         self._run(["systemctl", "daemon-reload"], timeout=60)
+        self._enable_timers()
 
     def _restart_web(self) -> None:
         self._run(["systemctl", "restart", "siem-web.service"], timeout=60)

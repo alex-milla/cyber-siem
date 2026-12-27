@@ -1,0 +1,43 @@
+# Patrones de escáneres y reconocimiento (herramientas y agentes de ataque).
+- id: artex-scanner-ua
+  name: "User-Agent de escáner agéntico (ARTEX y similares)"
+  description: "Peticiones con User-Agent de herramientas de pentesting/agentes (ARTEX, HexStrike, Cairn, PentAGI, nuclei, masscan, zgrab...)"
+  enabled: true
+  severity: alta
+  tags: [artex, agentic, scanning]
+  detection:
+    stream: firewall
+    where:
+      ua_regex: "(?i)(artex|hexstrike|cairn|pentagi|nuclei|masscan|zgrab|nikto|sqlmap|gobuster|feroxbuster)"
+    group_by: [zone_id]
+    window_minutes: 60
+    min_events: 1
+
+- id: sensitive-path-probe
+  name: "Sondeo de rutas sensibles (.env, .git, backups)"
+  description: "Peticiones repetidas a rutas típicas de reconocimiento y ficheros sensibles"
+  enabled: true
+  severity: media
+  tags: [recon, scanning]
+  detection:
+    stream: firewall
+    where:
+      path_regex: "(?i)(/\\.env|/\\.git/|/\\.aws/|/wp-config\\.php|/phpmyadmin|/vendor/phpunit|/backup|/dump\\.sql|\\.sql\\.gz)"
+    group_by: [client_ip, zone_id]
+    window_minutes: 10
+    min_events: 3
+
+- id: malicious-bot-post
+  name: "Bot automatizado con muchos POST fallidos"
+  description: "Ráfaga de POST bloqueados o con challenge desde una misma IP contra una zona"
+  enabled: false
+  severity: media
+  tags: [bot, brute-force]
+  detection:
+    stream: firewall
+    where:
+      method_in: ["POST"]
+      action_in: ["block", "managed_challenge"]
+    group_by: [client_ip, zone_id]
+    window_minutes: 10
+    min_events: 40

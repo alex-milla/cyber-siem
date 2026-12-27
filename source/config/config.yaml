@@ -13,3 +13,12 @@ cloudflare:
   lookback_hours: 24                 # primera pasada / zona sin checkpoint
   overlap_minutes: 10                # solape hacia atrás para no perder eventos con retraso
   daily_stats_refresh_days: 2        # días UTC a recalcular (ayer y hoy) en daily_stats
+
+detection:
+  window_hours: 26                   # ventana evaluada por pasada (solape con la pasada diaria)
+  rules_dir: "config/rules"          # reglas YAML (relativo a la raíz del proyecto)
+  feeds_enabled: true                # descargar feeds de IoC (tweetfeed/openphish/artex)
+  whitelist:                         # infraestructura propia: no cuenta para las reglas
+    exclude_ips: []                  # ej. ["203.0.113.10"]  (IP del origin)
+    exclude_ua_regex: []             # ej. ["(?i)wordpress/.*cron"]  (UA legítimo de wp-cron)
+    exclude_paths: []                # ej. ["/wp-cron.php"]

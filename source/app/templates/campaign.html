@@ -21,6 +21,9 @@
       <dt>Inicio (UTC)</dt><dd>{{ campaign.started_at|dt }}</dd>
       <dt>Fin (UTC)</dt><dd>{{ campaign.ended_at|dt }}</dd>
       <dt>Eventos</dt><dd>{{ campaign.event_count|num }}</dd>
+      {% if campaign.rule_id or campaign.rule_name %}
+      <dt>Reglas</dt><dd>{{ campaign.rule_name or '—' }} <span class="small muted mono">{% if campaign.rule_id %}({{ campaign.rule_id }}){% endif %}</span></dd>
+      {% endif %}
       <dt>Estado</dt><dd><span class="badge {{ STATUS_CSS.get(campaign.status, '') }}">{{ STATUS_LABELS.get(campaign.status, campaign.status) }}</span></dd>
       <dt>Severidad</dt><dd>{% if campaign.severity %}<span class="badge {{ SEVERITY_CSS.get(campaign.severity, '') }}">{{ SEVERITY_LABELS.get(campaign.severity, campaign.severity) }}</span>{% else %}—{% endif %}</dd>
     </dl>
@@ -82,4 +85,52 @@
     {% endif %}
   </section>
 </div>
+
+<section class="card" aria-label="Contexto de la campaña">
+  <h2>Contexto de la campaña</h2>
+  {% if context %}
+  <div class="ctx-grid">
+    <div><span class="kpi-label">Eventos</span><span class="mono">{{ context.events|num }}</span></div>
+    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ context.unique_ips|num }}</span></div>
+    <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ context.ips_type }}</span></div>
+    <div><span class="kpi-label">Ventana</span><span class="mono small">{{ context.window }}</span></div>
+  </div>
+  <div class="grid-2 ctx-sections">
+    <div>
+      <h3>Top ASNs</h3>
+      {% if context.top_asns %}
+      <ul class="plain-list">
+        {% for a in context.top_asns %}<li><span class="badge tech-badge mono">{{ a.asn }}</span> {{ a.name or '—' }} <span class="muted small">· {{ a.ips }} IPs</span></li>{% endfor %}
+      </ul>
+      {% else %}<p class="muted">—</p>{% endif %}
+      <h3>Acciones WAF</h3>
+      {% if context.waf_actions %}
+      <p>{% for action, n in context.waf_actions.items() %}<span class="badge action-badge">{{ action }}: {{ n|num }}</span> {% endfor %}</p>
+      {% else %}<p class="muted">—</p>{% endif %}
+      <h3>Países</h3>
+      {% if context.geo %}
+      <p>{% for c, n in context.geo.items() %}<span class="badge">{{ c }}: {{ n|num }}</span> {% endfor %}</p>
+      {% else %}<p class="muted">—</p>{% endif %}
+      <h3>Métodos</h3>
+      <p>{% if context.methods %}{% for m in context.methods %}<span class="badge mono">{{ m }}</span> {% endfor %}{% else %}<span class="muted">—</span>{% endif %}</p>
+    </div>
+    <div>
+      <h3>Paths más pedidos</h3>
+      <ul class="plain-list mono small">{% for p in context.paths %}<li>{{ p }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
+      <h3>User-Agents</h3>
+      <ul class="plain-list small">{% for ua in context.user_agents %}<li>{{ ua }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
+      <h3>IoCs coincididos</h3>
+      <p>{% if context.ioc_matches %}{% for m in context.ioc_matches %}<span class="badge ioc-badge">{{ m }}</span> {% endfor %}{% else %}<span class="muted">ninguno</span>{% endif %}</p>
+      {% if context.related_events_same_tenant_other_zones %}
+      <h3>Mismas IPs en otras zonas del tenant</h3>
+      <ul class="plain-list small">{% for r in context.related_events_same_tenant_other_zones %}<li class="mono">{{ zone_domains.get(r.zone_id, r.zone_id) }}: {{ r.events|num }} eventos</li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+  </div>
+  {% elif context_error %}
+  <p class="muted">{{ context_error }}</p>
+  {% else %}
+  <p class="muted">Sin contexto disponible.</p>
+  {% endif %}
+</section>
 {% endblock %}

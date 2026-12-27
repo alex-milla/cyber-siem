@@ -66,6 +66,9 @@ class WebFakeClickHouse:
             ("events", 2_500_000, 1234, 3),
             ("daily_stats", 40_000, 90, 1),
         ]
+        # Para el contexto de campañas (detección): lista ordenada (subcadena SQL, filas)
+        self.context_rows: list[tuple[str, list[tuple]]] | None = None
+        self.related_rows: list[tuple] = [("zone-aie", 5)]
         self.fail = False
         self.queries: list[tuple[str, dict[str, Any]]] = []
 
@@ -83,6 +86,15 @@ class WebFakeClickHouse:
             raise RuntimeError("ClickHouse caído")
         if "FROM system.parts" in flat:
             return FakeResult(self.ch_parts_rows)
+        if self.context_rows is not None and "FROM siem.events" in flat and (
+            "zone_id = {zone:String}" in flat or ("zones:Array(String)" in flat and "ips:Array(String)" in flat)
+        ):
+            if "zone_id = {zone:String}" in flat:
+                for needle, rows in self.context_rows:
+                    if needle in flat:
+                        return FakeResult(rows)
+                raise AssertionError(f"consulta de contexto inesperada en WebFakeClickHouse: {flat}")
+            return FakeResult(self.related_rows)
         zones = set(str(z) for z in (params.get("zones") or []))
         if "FROM siem.daily_stats FINAL" in flat and "GROUP BY day" in flat:
             agg: dict[date, list[int]] = {}

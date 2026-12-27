@@ -376,11 +376,27 @@ def campaign_detail(
     zone: str = "",
     user: User = Depends(current_user),
     session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
 ):
     scope = _scope(session, user, tenant, zone)
     campaign = session.get(Campaign, campaign_id)
     if campaign is None or campaign.zone_id not in _visible_zone_ids(scope):
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
+
+    # Contexto agregado de la campaña (fase 3): top ASNs, paths, UAs, IoCs...
+    context: dict[str, Any] | None = None
+    context_error: str | None = None
+    if ch is None:
+        context_error = "ClickHouse no disponible: no se puede calcular el contexto de la campaña."
+    else:
+        try:
+            from detection import correlation as detection_correlation
+
+            context = detection_correlation.build_campaign_context(campaign_id, session=session, ch=ch)
+        except Exception:  # noqa: BLE001 - el detalle debe seguir funcionando sin contexto
+            logger.exception("campaign_detail: no se pudo construir el contexto de %s", campaign_id)
+            context_error = "No se ha podido calcular el contexto de la campaña en ClickHouse."
+
     analysis = session.exec(
         select(AiAnalysis)
         .where(AiAnalysis.campaign_id == campaign_id)
@@ -409,6 +425,8 @@ def campaign_detail(
             "zone_color": zone_meta["color"],
             "analysis": analysis,
             "payload": payload,
+            "context": context,
+            "context_error": context_error,
             "can_edit": user.role in ("admin", "analyst"),
             "manual_statuses": MANUAL_CAMPAIGN_STATUSES,
             "zone_domains": domain_by_id,

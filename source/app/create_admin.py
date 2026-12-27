@@ -24,7 +24,8 @@ if __package__ in (None, ""):
 from sqlmodel import select  # noqa: E402
 
 from app.auth import ROLES, hash_password  # noqa: E402
-from app.db import get_sqlite_session, init_db  # noqa: E402
+from app.db import get_sqlite_session  # noqa: E402
+from app.migrations import ensure_schema  # noqa: E402
 from app.models import Tenant, User  # noqa: E402
 from config_loader import load_env  # noqa: E402
 
@@ -33,7 +34,7 @@ USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
 
 def admin_exists() -> bool:
     """True si ya hay al menos un usuario con rol admin (crea las tablas si faltan)."""
-    init_db()
+    ensure_schema()
     with get_sqlite_session() as session:
         return session.exec(select(User).where(User.role == "admin")).first() is not None
 
@@ -110,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.check_admin:
             return 0 if admin_exists() else 1
-        init_db()
+        ensure_schema()
         with get_sqlite_session() as session:
             if args.password_stdin:
                 password = sys.stdin.readline().rstrip("\r\n")

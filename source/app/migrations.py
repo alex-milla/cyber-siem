@@ -16,7 +16,7 @@ aplica sobre la BD configurada (SQLITE_PATH o data/siem.db).
 from __future__ import annotations
 
 import sys
-from typing import Callable
+from typing import Any, Callable
 
 from sqlalchemy.engine import Engine
 
@@ -24,8 +24,36 @@ from app.db import get_engine, init_db
 
 Migration = Callable[[object], None]
 
-# (número, función). Números consecutivos empezando en 1. Vacío = esquema inicial.
-MIGRATIONS: list[tuple[int, Migration]] = []
+def _columns(conn: Any, table: str) -> set[str]:
+    return {str(row[1]) for row in conn.exec_driver_sql(f"PRAGMA table_info({table})").fetchall()}
+
+
+def _m001_campaign_detection(conn: Any) -> None:
+    """Fase 3: columnas de detección en `campaign` + índice único de dedupe.
+
+    Idempotente: en una BD nueva `create_all` ya crea las columnas; solo se
+    añaden las que falten (ALTER TABLE ADD COLUMN no admite UNIQUE en SQLite).
+    """
+    existing = _columns(conn, "campaign")
+    wanted = {
+        "rule_id": "TEXT",
+        "rule_name": "TEXT",
+        "selector": "TEXT",
+        "dedupe_key": "TEXT",
+        "created_at": "DATETIME",
+    }
+    for column, sql_type in wanted.items():
+        if column not in existing:
+            conn.exec_driver_sql(f"ALTER TABLE campaign ADD COLUMN {column} {sql_type}")
+    conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_campaign_dedupe_key ON campaign (dedupe_key)"
+    )
+
+
+# (número, función). Números consecutivos empezando en 1.
+MIGRATIONS: list[tuple[int, Migration]] = [
+    (1, _m001_campaign_detection),
+]
 
 
 def schema_version(engine: Engine) -> int:

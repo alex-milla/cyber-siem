@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from app.db import init_db
+from app.migrations import ensure_schema
 from app.routers import events_api, views
 from app.templating import STATIC_DIR, render
 from config_loader import load_env
@@ -58,7 +58,7 @@ def create_app(*, secret_key: str | None = None, init_database: bool = True) -> 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if init_database:
-            init_db()
+            ensure_schema()
         yield
 
     app = FastAPI(title="SIEM-LXC", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)

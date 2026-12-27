@@ -1,0 +1,45 @@
+# Reglas de fuerza bruta / abuso de WordPress.
+# El motor las evalúa en SQL sobre ClickHouse (siem.events) por bloques de
+# `window_minutes`; la correlación agrupa las detecciones en campañas.
+# Severidades válidas: baja | media | alta | critica
+- id: wp-login-bruteforce
+  name: "Fuerza bruta contra wp-login"
+  description: "Más de 50 requests a wp-login/xmlrpc desde una misma IP en 5 minutos"
+  enabled: true
+  severity: media
+  tags: [wordpress, brute-force]
+  detection:
+    stream: firewall
+    where:
+      path_in: ["/wp-login.php", "/xmlrpc.php"]
+    group_by: [client_ip, zone_id]
+    window_minutes: 5
+    min_events: 50
+
+- id: wp-login-bruteforce-alta
+  name: "Fuerza bruta intensa contra wp-login"
+  description: "Más de 200 requests a wp-login/xmlrpc desde una misma IP en 5 minutos"
+  enabled: true
+  severity: alta
+  tags: [wordpress, brute-force]
+  detection:
+    stream: firewall
+    where:
+      path_in: ["/wp-login.php", "/xmlrpc.php"]
+    group_by: [client_ip, zone_id]
+    window_minutes: 5
+    min_events: 200
+
+- id: wp-user-enumeration
+  name: "Enumeración de usuarios de WordPress"
+  description: "Muchas peticiones a la API de usuarios o ?author= desde una misma IP"
+  enabled: true
+  severity: media
+  tags: [wordpress, recon]
+  detection:
+    stream: firewall
+    where:
+      path_regex: "(?i)(/wp-json/wp/v2/users|\\?author=\\d+|/wp-json/wp/v2/comments)"
+    group_by: [client_ip, zone_id]
+    window_minutes: 10
+    min_events: 25

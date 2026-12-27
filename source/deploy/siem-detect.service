@@ -1,0 +1,12 @@
+[Unit]
+Description=SIEM-LXC detección (feeds IoC + reglas YAML + campañas)
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=__APP_DIR__
+EnvironmentFile=__APP_DIR__/.env
+ExecStart=__APP_DIR__/venv/bin/python -m detection.engine
+TimeoutStartSec=30min
+Nice=10

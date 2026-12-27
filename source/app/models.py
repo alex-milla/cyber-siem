@@ -36,6 +36,13 @@ class Campaign(SQLModel, table=True):
     event_count: int
     status: str  # "new" | "analyzed" | "confirmed" | "false_positive"
     severity: str | None = None
+    # Fase 3 (detección): reglas que la originaron, selector JSON para reconstruir
+    # sus eventos y clave de dedupe para no duplicar campañas entre pasadas.
+    rule_id: str | None = None
+    rule_name: str | None = None
+    selector: str | None = None  # JSON: {"version":1,"rules":[...]}
+    dedupe_key: str | None = None  # índice único creado por la migración 1
+    created_at: datetime | None = None
 
 
 class AiAnalysis(SQLModel, table=True):

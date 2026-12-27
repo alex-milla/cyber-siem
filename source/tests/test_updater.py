@@ -37,6 +37,9 @@ def make_fake_app(root: Path, version: str = "0.0.0.1", *, main_text: str | None
     (root / "deploy" / "siem-update.service").write_text(
         "[Service]\nWorkingDirectory=__APP_DIR__\nExecStart=__APP_DIR__/venv/bin/python -m app.updater\n"
     )
+    (root / "deploy" / "siem-poller.timer").write_text(
+        "[Timer]\nOnCalendar=*-*-* *:00:00\nUnit=siem-poller.service\n"
+    )
     (root / "config").mkdir(exist_ok=True)
     (root / "config" / "config.yaml").write_text(config_text)
     (root / "sql").mkdir(exist_ok=True)
@@ -289,6 +292,7 @@ def test_update_completa_swap_backup_validacion_y_reinicio(app_dir, tmp_path, mo
     assert any("app.selfcheck" in c for c in cmds)
     assert any("-m app.migrations" in c for c in cmds)
     assert any("systemctl daemon-reload" in c for c in cmds)
+    assert any("systemctl enable --now siem-poller.timer" in c for c in cmds)
     assert any("systemctl restart siem-web.service" in c for c in cmds)
     assert not any("pip install" in c for c in cmds)  # requirements sin cambios
 

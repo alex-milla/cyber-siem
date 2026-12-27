@@ -1,0 +1,11 @@
+[Unit]
+Description=Detección diaria SIEM-LXC (06:00)
+
+[Timer]
+OnCalendar=*-*-* 06:00:00
+Persistent=true
+RandomizedDelaySec=300
+Unit=siem-detect.service
+
+[Install]
+WantedBy=timers.target
