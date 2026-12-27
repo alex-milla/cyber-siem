@@ -2,17 +2,14 @@
 
 Mini SIEM self-hosted para vigilar los eventos de firewall y el tráfico de varios dominios de Cloudflare (multi-tenant), con detección de campañas, análisis asistido por IA e informes.
 
-> Estado actual: **v0.0.0.6** — fases 1 (ingesta), 2 (consola v1 + actualizador), 3 (detección), 4 (IA: análisis de campañas, triaje automático y consultas ad-hoc), 5 (informes semanales MD/HTML/PDF con resumen IA) y 6 (hardening) implementadas, con **panel Admin → IA / APIs** (perfiles con clave cifrada, todos los proveedores del documento, ventana de contexto, pipeline y trabajos en segundo plano). Queda la validación con infraestructura real en el LXC (ver `md/estado.md`).
+> Estado actual: **v0.0.0.6** — fases 1 (ingesta), 2 (consola v1 + actualizador), 3 (detección), 4 (IA: análisis de campañas, triaje automático y consultas ad-hoc), 5 (informes semanales MD/HTML/PDF con resumen IA) y 6 (hardening) implementadas, con **panel Admin → IA / APIs** (perfiles con clave cifrada, todos los proveedores soportados, ventana de contexto, pipeline y trabajos en segundo plano). Queda la validación con infraestructura real en el LXC.
 
 ## Estructura
 
 ```text
-md/
-  siem-lxc-especificación-completa-del-proyecto.md   # especificación
-  estado.md                                          # estado y decisiones del proyecto
 source/
   install.sh             # instalación/actualización en LXC Debian 12 (root)
-  VERSION                # versión instalada (p. ej. 0.0.0.3)
+  VERSION                # versión instalada (p. ej. 0.0.0.6)
   config/config.yaml     # general / tenancy / cloudflare / detection (whitelist)
   config/ai.yaml         # proveedores IA (OpenAI-compatible) y cadenas por tarea
   config/rules/          # reglas YAML de detección (brute-force.yaml, scanner-patterns.yaml)
@@ -93,7 +90,7 @@ systemctl start siem-poller.service
 - CSRF: `SameSite=Lax` + comprobación de `Origin`/`Sec-Fetch-Site` en todo POST/PUT/PATCH/DELETE (si el navegador manda un origen ajeno se rechaza con 403, también en `/api`).
 - Cabeceras: CSP (`script-src 'self' 'unsafe-eval'` por htmx), `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `Cache-Control: no-store` fuera de `/static`.
 - Hardening del LXC: unidades systemd con `UMask=0077`; `data/` con permisos 700; `.env` 600; ClickHouse solo en `127.0.0.1` con usuario dedicado `siem`; copia diaria de SQLite (`siem-backup.timer`, 03:30) en `data/backups/db/` con `integrity_check` y retención de 14; escucha de la consola configurable con `WEB_HOST`/`WEB_PORT` en `.env` (por defecto `0.0.0.0:8000`: solo LAN/Tailscale, nunca internet; pon `WEB_HOST=10.0.0.x` para restringir a la IP del LXC).
-- Checklist operativa de la spec (§13 y §16) y su estado (hecho en código / pendiente de validar en el LXC) en `md/estado.md`.
+- Checklist operativa de seguridad (§13 y §16 de la especificación interna) y su estado (hecho en código / pendiente de validar en el LXC) en la documentación interna del proyecto (carpeta local `md/`, no versionada).
 
 ## Fases
 
