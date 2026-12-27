@@ -1,0 +1,173 @@
+"""Fixtures y dobles de prueba (Cloudflare API falsa y ClickHouse en memoria)."""
+from __future__ import annotations
+
+import os
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlmodel import Session
+
+from app.db import get_engine, init_db
+
+# Entorno de tests: secreto de sesión fijo y sin .env real del proyecto.
+os.environ.setdefault("APP_SECRET_KEY", "test-secret-key-for-tests")
+os.environ.setdefault("SIEM_ENV_FILE", str(Path(__file__).resolve().parent / "no-such.env"))
+
+
+def utc(*args: int) -> datetime:
+    return datetime(*args, tzinfo=timezone.utc)
+
+
+def parse_dt(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def make_event(
+    dt: datetime,
+    ip: str = "93.123.109.165",
+    ray: str = "a6f39b06e9830d4a",
+    action: str = "block",
+    path: str = "/wp-login.php",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Evento con la forma que devuelve firewallEventsAdaptive."""
+    ev: dict[str, Any] = {
+        "datetime": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "action": action,
+        "source": "firewallManaged",
+        "ruleId": "9ce4e284ff2a486aaa37d642bff5a079",
+        "clientIp": ip,
+        "clientAsn": "48090",
+        "clientASNDescription": "TECHOFF SRV LIMITED",
+        "clientCountryName": "NL",
+        "clientRequestPath": path,
+        "userAgent": "Mozilla/5.0 (compatible; test-bot)",
+        "rayName": ray,
+    }
+    ev.update(extra)
+    return ev
+
+
+class FakeResult:
+    def __init__(self, rows: list[tuple]) -> None:
+        self.result_rows = rows
+
+
+class FakeClickHouse:
+    """Sustituto en memoria de clickhouse-connect para los tests."""
+
+    def __init__(self) -> None:
+        self.inserted: list[tuple[str, list[tuple], list[str]]] = []
+        self.queries: list[tuple[str, dict[str, Any]]] = []
+        self.commands: list[str] = []
+        self.existing_rays: set[tuple[str, str]] = set()
+        self.event_stats_rows: list[tuple] = []
+        self.ddl = (
+            "CREATE TABLE siem.events (...) ENGINE = MergeTree ORDER BY (...)"
+            " TTL toDateTime(datetime) + toIntervalDay(90)"
+        )
+        self.fail_on_schema = False
+        self.fail_event_stats = False
+
+    def insert(self, table: str, data: Any, column_names: list[str] | None = None, **_: Any) -> None:
+        cols = list(column_names or [])
+        rows = [tuple(r) for r in data]
+        self.inserted.append((table, rows, cols))
+        if table == "siem.events" and cols:
+            idx = {name: i for i, name in enumerate(cols)}
+            for row in rows:
+                if row[idx["cf_ray"]]:
+                    self.existing_rays.add((str(row[idx["zone_id"]]), str(row[idx["cf_ray"]])))
+
+    def query(self, sql: str, parameters: dict[str, Any] | None = None, **_: Any) -> FakeResult:
+        flat = " ".join(sql.split())
+        params = dict(parameters or {})
+        self.queries.append((flat, params))
+        if flat.startswith("SELECT 1 FROM"):
+            if self.fail_on_schema:
+                raise RuntimeError("Table siem.events doesn't exist")
+            return FakeResult([])
+        if flat.startswith("SHOW CREATE TABLE"):
+            return FakeResult([(self.ddl,)])
+        if "SELECT cf_ray FROM siem.events" in flat:
+            zone_id = str(params.get("zone_id"))
+            return FakeResult([(ray,) for (z, ray) in sorted(self.existing_rays) if z == zone_id])
+        if "toDate(datetime) AS day" in flat:
+            if self.fail_event_stats:
+                raise RuntimeError("ClickHouse no disponible")
+            return FakeResult([tuple(r) for r in self.event_stats_rows])
+        raise AssertionError(f"consulta inesperada en FakeClickHouse: {flat}")
+
+    def command(self, sql: str, **_: Any) -> None:
+        self.commands.append(" ".join(sql.split()))
+
+    # Utilidades para los tests
+    def inserts_of(self, table: str) -> list[tuple[list[tuple], list[str]]]:
+        return [(rows, cols) for (t, rows, cols) in self.inserted if t == table]
+
+    def single_insert(self, table: str) -> tuple[list[tuple], list[str]]:
+        data = self.inserts_of(table)
+        assert len(data) == 1, f"se esperaba exactamente un INSERT en {table}, hay {len(data)}"
+        return data[0]
+
+
+class FakeCloudflareApi:
+    """Sustituto de CloudflareApi. Filtra por ventana como la API real."""
+
+    def __init__(self, zones: list[dict[str, Any]] | None = None) -> None:
+        self.zones = list(zones or [])
+        self.firewall: dict[str, Any] = {}  # zone_id -> list[event] | callable(since, until, limit)
+        self.http_requests: dict[tuple[str, date], Any] = {}  # (zone_id, day) -> int | Exception
+        self.firewall_calls: list[dict[str, Any]] = []
+        self.http_calls: list[tuple[str, datetime, datetime]] = []
+
+    def list_zones(self) -> list[dict[str, Any]]:
+        return list(self.zones)
+
+    def fetch_firewall(self, zone_id: str, since: datetime, until: datetime, limit: int) -> list[dict[str, Any]]:
+        self.firewall_calls.append({"zone_id": zone_id, "since": since, "until": until, "limit": limit})
+        value = self.firewall.get(zone_id, [])
+        if callable(value):
+            return value(since, until, limit)
+        out = []
+        for ev in value:
+            dt = parse_dt(ev["datetime"])
+            if since <= dt < until:
+                out.append(ev)
+        return out
+
+    def fetch_http_requests(self, zone_id: str, day_start: datetime, day_end: datetime) -> int:
+        self.http_calls.append((zone_id, day_start, day_end))
+        value = self.http_requests.get((zone_id, day_start.date()), 0)
+        if isinstance(value, Exception):
+            raise value
+        return int(value)
+
+
+@pytest.fixture
+def cfg() -> dict[str, Any]:
+    return {
+        "general": {"timezone": "Europe/Madrid", "retention_raw_days": 90},
+        "tenancy": {
+            "default_tenant": "alex-proyectos",
+            "zone_tenant_map": {"client.example": "cliente-x"},
+        },
+        "cloudflare": {
+            "poll_interval_min": 15,
+            "fetch_limit": 1000,
+            "datasets": ["firewall", "http_agg"],
+            "lookback_hours": 24,
+            "overlap_minutes": 10,
+            "daily_stats_refresh_days": 2,
+        },
+    }
+
+
+@pytest.fixture
+def session(tmp_path) -> Session:
+    engine = get_engine(tmp_path / "siem-test.db")
+    init_db(engine)
+    with Session(engine) as s:
+        yield s

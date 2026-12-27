@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}Campaña {{ campaign.id }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1 class="mono">Campaña {{ campaign.id }}</h1>
+    <p class="muted">Dominio <strong>{{ domain }}</strong>
+      · <span class="badge {{ STATUS_CSS.get(campaign.status, '') }}">{{ STATUS_LABELS.get(campaign.status, campaign.status) }}</span>
+      {% if campaign.severity %}<span class="badge {{ SEVERITY_CSS.get(campaign.severity, '') }}">severidad {{ SEVERITY_LABELS.get(campaign.severity, campaign.severity) }}</span>{% endif %}
+    </p>
+  </div>
+  <a class="btn" href="/campaigns{{ scope.qs() }}">← Volver a campañas</a>
+</div>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Resumen</h2>
+    <dl class="kv">
+      <dt>ID</dt><dd class="mono">{{ campaign.id }}</dd>
+      <dt>Dominio</dt><dd>{{ domain }}</dd>
+      <dt>Inicio (UTC)</dt><dd>{{ campaign.started_at|dt }}</dd>
+      <dt>Fin (UTC)</dt><dd>{{ campaign.ended_at|dt }}</dd>
+      <dt>Eventos</dt><dd>{{ campaign.event_count|num }}</dd>
+      <dt>Estado</dt><dd><span class="badge {{ STATUS_CSS.get(campaign.status, '') }}">{{ STATUS_LABELS.get(campaign.status, campaign.status) }}</span></dd>
+      <dt>Severidad</dt><dd>{% if campaign.severity %}<span class="badge {{ SEVERITY_CSS.get(campaign.severity, '') }}">{{ SEVERITY_LABELS.get(campaign.severity, campaign.severity) }}</span>{% else %}—{% endif %}</dd>
+    </dl>
+    {% if can_edit %}
+    <div class="status-actions">
+      <span class="muted">Marcar como:</span>
+      <form method="post" action="/campaigns/{{ campaign.id }}/status">
+        {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <input type="hidden" name="status" value="confirmed">
+        <button class="btn btn-sm btn-ok" type="submit" {{ 'disabled' if campaign.status == 'confirmed' }}>Confirmada</button>
+      </form>
+      <form method="post" action="/campaigns/{{ campaign.id }}/status">
+        {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <input type="hidden" name="status" value="false_positive">
+        <button class="btn btn-sm" type="submit" {{ 'disabled' if campaign.status == 'false_positive' }}>Falso positivo</button>
+      </form>
+      <form method="post" action="/campaigns/{{ campaign.id }}/status">
+        {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <input type="hidden" name="status" value="new">
+        <button class="btn btn-sm" type="submit" {{ 'disabled' if campaign.status == 'new' }}>Reabrir</button>
+      </form>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>Análisis IA</h2>
+    {% if analysis and payload %}
+    <p class="muted small">Proveedor <strong>{{ analysis.provider }}</strong> · modelo <code>{{ analysis.model }}</code> · {{ analysis.created_at|dt }}</p>
+    <dl class="kv">
+      <dt>Veredicto</dt><dd><span class="badge verdict-badge">{{ payload.get('verdict', analysis.verdict) }}</span> <span class="muted">(confianza {{ '%.0f'|format((payload.get('confidence', analysis.confidence) or 0) * 100) }}%)</span></dd>
+      <dt>Tipo</dt><dd>{{ payload.get('campaign_type', '—') }}</dd>
+      <dt>Severidad</dt><dd>{% set sev = payload.get('severity') %}{% if sev %}<span class="badge {{ SEVERITY_CSS.get(sev, '') }}">{{ SEVERITY_LABELS.get(sev, sev) }}</span>{% else %}—{% endif %}</dd>
+      <dt>Riesgo de FP</dt><dd>{{ payload.get('false_positive_risk', '—') }}</dd>
+      <dt>MITRE ATT&CK</dt>
+      <dd>
+        {% for tech in payload.get('mitre_attack', []) %}<span class="badge tech-badge">{{ tech }}</span> {% else %}—{% endfor %}
+      </dd>
+      {% set fw = payload.get('framework_similarity') or {} %}
+      <dt>Frameworks similares</dt>
+      <dd>
+        {% for m in fw.get('matches', []) %}<span class="badge fw-badge">{{ m }}</span> {% else %}<span class="muted">ninguno</span>{% endfor %}
+        {% if fw.get('evidence') %}<div class="small muted">Evidencia: {{ fw.get('evidence') }}</div>{% endif %}
+      </dd>
+    </dl>
+    <h3>Narrativa</h3>
+    <div class="narrative">{{ payload.get('narrative', '')|md }}</div>
+    <h3>Acciones recomendadas</h3>
+    {% if payload.get('recommended_actions') %}
+    <ul class="actions-list">
+      {% for action in payload.get('recommended_actions', []) %}<li>{{ action }}</li>{% endfor %}
+    </ul>
+    {% else %}<p class="muted">—</p>{% endif %}
+    {% elif analysis %}
+    <p class="muted">El análisis guardado no contiene un payload JSON válido.</p>
+    {% else %}
+    <p class="muted">Sin análisis IA todavía.</p>
+    <p><span class="btn btn-disabled" title="El análisis con IA estará disponible en la fase 4">Analizar con IA</span></p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

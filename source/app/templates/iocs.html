@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}IoCs{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>IoCs</h1>
+    <p class="muted">Indicadores de compromiso globales (compartidos entre tenants). Solo administradores y analistas.</p>
+  </div>
+</div>
+
+<section class="card">
+  <h2>Nuevo IoC</h2>
+  <form method="post" action="/iocs" class="filters filters-inline">
+    <label>Tipo
+      <select name="type" required>
+        {% for t in IOC_TYPES %}
+        <option value="{{ t }}" {{ 'selected' if form.type == t }}>{{ t }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label class="grow">Valor
+      <input type="text" name="value" value="{{ form.value }}" placeholder="1.2.3.4 · dominio.com · patrón de UA o path" class="mono" maxlength="500" required>
+    </label>
+    <label>Fuente
+      <select name="source" required>
+        {% for s in IOC_SOURCES %}
+        <option value="{{ s }}" {{ 'selected' if form.source == s }}>{{ s }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="filter-actions">
+      <button type="submit" class="btn btn-primary">Añadir IoC</button>
+    </div>
+  </form>
+</section>
+
+<section class="card">
+  <div class="table-meta">
+    <h2>Indicadores ({{ iocs|length }})</h2>
+    <form method="get" action="/iocs" class="filters filters-inline filters-compact">
+      <label>Tipo
+        <select name="type">
+          <option value="">Todos</option>
+          {% for t in IOC_TYPES %}
+          <option value="{{ t }}" {{ 'selected' if type_filter == t }}>{{ t }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label>Valor contiene
+        <input type="text" name="q" value="{{ q }}" class="mono" maxlength="200">
+      </label>
+      <button type="submit" class="btn btn-sm">Filtrar</button>
+      {% if type_filter or q %}<a class="btn btn-sm" href="/iocs">Limpiar</a>{% endif %}
+    </form>
+  </div>
+  {% if iocs %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Tipo</th><th>Valor</th><th>Fuente</th><th>Creado (UTC)</th><th></th></tr></thead>
+      <tbody>
+        {% for ioc in iocs %}
+        <tr>
+          <td><span class="badge ioc-badge">{{ ioc.type }}</span></td>
+          <td class="mono path">{{ ioc.value }}</td>
+          <td>{{ ioc.source }}</td>
+          <td class="nowrap">{{ ioc.created_at|dt }}</td>
+          <td class="nowrap">
+            <form method="post" action="/iocs/{{ ioc.id }}/delete" data-confirm="¿Eliminar el IoC {{ ioc.value }}?">
+              <button class="btn btn-sm btn-danger" type="submit">Eliminar</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">No hay IoCs{% if type_filter or q %} con esos filtros{% endif %}. Añade el primero con el formulario de arriba o espera a la descarga de feeds (fase 3).</p>
+  {% endif %}
+</section>
+{% endblock %}

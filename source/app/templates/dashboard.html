@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Dashboard</h1>
+    <p class="muted">Resumen de hoy ({{ today.isoformat() }}, UTC){% if scope.selected_tenant %} · tenant <strong>{{ scope.selected_tenant.name }}</strong>{% endif %}{% if scope.selected_zone %} · dominio <strong>{{ scope.selected_zone.domain }}</strong>{% endif %}</p>
+  </div>
+  <a class="btn" href="/events">Explorar eventos</a>
+</div>
+
+<section class="kpi-grid" aria-label="KPIs del día">
+  <div class="card kpi">
+    <span class="kpi-label">Peticiones hoy</span>
+    <span class="kpi-value">{{ summary.requests|num if summary.requests is not none else '—' }}</span>
+  </div>
+  <div class="card kpi">
+    <span class="kpi-label">Eventos firewall hoy</span>
+    <span class="kpi-value">{{ summary.threats|num if summary.threats is not none else '—' }}</span>
+  </div>
+  <div class="card kpi kpi-danger">
+    <span class="kpi-label">Bloqueos hoy</span>
+    <span class="kpi-value">{{ summary.blocked|num if summary.blocked is not none else '—' }}</span>
+  </div>
+  <div class="card kpi">
+    <span class="kpi-label">IPs únicas hoy</span>
+    <span class="kpi-value">{{ summary.unique_ips|num if summary.unique_ips is not none else '—' }}</span>
+  </div>
+  <div class="card kpi kpi-warn">
+    <span class="kpi-label">Campañas activas</span>
+    <span class="kpi-value">{{ active_campaigns|num }}</span>
+  </div>
+</section>
+
+<section class="card">
+  <h2>Serie diaria (últimos 14 días, UTC)</h2>
+  <div id="daily-chart" class="chart" data-url="{{ chart_url }}">
+    <p class="muted">Cargando gráfico…</p>
+  </div>
+</section>
+
+<div class="grid-2">
+  <section class="card">
+    <h2>Campañas recientes</h2>
+    {% if recent_campaigns %}
+    <table class="data">
+      <thead><tr><th>ID</th><th>Dominio</th><th>Inicio</th><th>Eventos</th><th>Severidad</th><th>Estado</th></tr></thead>
+      <tbody>
+      {% for c in recent_campaigns %}
+        <tr>
+          <td class="mono"><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
+          <td>{{ zone_domains.get(c.zone_id, c.zone_id) }}</td>
+          <td class="nowrap">{{ c.started_at|dt_short }}</td>
+          <td>{{ c.event_count|num }}</td>
+          <td>{% if c.severity %}<span class="badge {{ SEVERITY_CSS.get(c.severity, '') }}">{{ SEVERITY_LABELS.get(c.severity, c.severity) }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td><span class="badge {{ STATUS_CSS.get(c.status, '') }}">{{ STATUS_LABELS.get(c.status, c.status) }}</span></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Todavía no hay campañas. El motor de detección (fase 3) las generará a partir de los eventos ingeridos.</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <h2>Última ingesta por dominio</h2>
+    {% if poll_states %}
+    <table class="data">
+      <thead><tr><th>Dominio</th><th>Último checkpoint (UTC)</th></tr></thead>
+      <tbody>
+      {% for s in poll_states %}
+        <tr><td>{{ s.domain }}</td><td class="nowrap">{{ s.last_ts|dt }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="muted">Sin datos de ingesta todavía. El poller (<code>systemctl start siem-poller.service</code>) rellena esta tabla en su primera pasada.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/static/echarts.min.js" defer></script>
+<script src="/static/dashboard.js" defer></script>
+{% endblock %}

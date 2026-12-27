@@ -1,0 +1,659 @@
+"""Vistas HTML de la consola (FastAPI + HTMX + Jinja2)."""
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import re
+from datetime import date, timedelta
+from typing import Any
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, Form, HTTPException, Request
+from fastapi.responses import RedirectResponse
+from sqlmodel import Session, func, select
+
+from app import queries
+from app.auth import (
+    COOKIE_NAME,
+    create_session,
+    current_user,
+    hash_password,
+    optional_user,
+    require_role,
+    session_max_age,
+    verify_password,
+)
+from app.deps import get_ch, get_db
+from app.models import AiAnalysis, Campaign, Ioc, PollState, Tenant, User
+from app.scope import Scope, resolve_scope
+from app.templating import IOC_SOURCES, IOC_TYPES, render
+from app.timeutils import utcnow
+
+logger = logging.getLogger("siem.web")
+
+router = APIRouter()
+
+ROLES = ("admin", "analyst", "client")
+CAMPAIGN_STATUSES = ("new", "analyzed", "confirmed", "false_positive")
+MANUAL_CAMPAIGN_STATUSES = ("new", "confirmed", "false_positive")
+IOC_OK_MESSAGES = {
+    "created": "IoC creado correctamente.",
+    "deleted": "IoC eliminado.",
+}
+USER_OK_MESSAGES = {
+    "created": "Usuario creado correctamente.",
+    "deleted": "Usuario eliminado.",
+    "password": "Contraseña actualizada.",
+}
+USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,50}$")
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _cookie_secure() -> bool:
+    return (os.environ.get("COOKIE_SECURE") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _safe_next(value: str | None) -> str:
+    """Solo permite redirecciones locales ('/algo', nunca '//evil.com')."""
+    val = (value or "").strip()
+    if not val.startswith("/") or val.startswith("//") or "\\" in val:
+        return "/"
+    if any(ord(ch) < 32 for ch in val):
+        return "/"
+    return val
+
+
+def _parse_int(value: Any) -> int | None:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _scope(session: Session, user: User, tenant: str | None, zone: str | None) -> Scope:
+    return resolve_scope(session, user, _parse_int(tenant), (zone or "").strip() or None)
+
+
+def _visible_zone_ids(scope: Scope) -> set[str]:
+    return {z.cf_zone_id for z in scope.all_zones}
+
+
+def _parse_date(value: str | None, default: date) -> tuple[date, str | None]:
+    raw = (value or "").strip()
+    if not raw:
+        return default, None
+    try:
+        return date.fromisoformat(raw), None
+    except ValueError:
+        return default, "Fecha no válida (formato AAAA-MM-DD)."
+
+
+def _validate_password(password: str) -> str | None:
+    if not password or len(password) < 8:
+        return "La contraseña debe tener al menos 8 caracteres."
+    if len(password.encode("utf-8")) > 72:
+        return "La contraseña no puede superar 72 bytes (límite de bcrypt)."
+    return None
+
+
+# --------------------------------------------------------------------------- auth
+
+
+@router.get("/login")
+def login_page(
+    request: Request,
+    next: str = "",
+    session: Session = Depends(get_db),
+):
+    if optional_user(request, session) is not None:
+        return RedirectResponse(_safe_next(next), status_code=303)
+    return render(
+        request,
+        "login.html",
+        {"error": None, "next": _safe_next(next), "username": ""},
+    )
+
+
+@router.post("/login")
+def login_submit(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+    next: str = Form(""),
+    session: Session = Depends(get_db),
+):
+    username = username.strip()
+    user = session.exec(select(User).where(User.username == username)).first()
+    if user is None or not verify_password(user, password):
+        return render(
+            request,
+            "login.html",
+            {
+                "error": "Usuario o contraseña incorrectos.",
+                "next": _safe_next(next),
+                "username": username,
+            },
+            status_code=401,
+        )
+    response = RedirectResponse(_safe_next(next), status_code=303)
+    response.set_cookie(
+        COOKIE_NAME,
+        create_session(user),
+        max_age=session_max_age(),
+        httponly=True,
+        samesite="lax",
+        secure=_cookie_secure(),
+        path="/",
+    )
+    return response
+
+
+@router.post("/logout")
+def logout():
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(COOKIE_NAME, path="/")
+    return response
+
+
+# --------------------------------------------------------------------------- dashboard
+
+
+@router.get("/")
+def dashboard(
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    scope = _scope(session, user, tenant, zone)
+    zone_ids = scope.zone_ids
+    today = utcnow().date()
+    summary: dict[str, int | None] = {"requests": 0, "blocked": 0, "unique_ips": 0, "threats": 0}
+    error: str | None = None
+    if ch is None:
+        error = "ClickHouse no disponible: no se pueden mostrar los KPIs ni el gráfico."
+        summary = {"requests": None, "blocked": None, "unique_ips": None, "threats": None}
+    elif zone_ids:
+        try:
+            summary = queries.fetch_today_summary(ch, zone_ids, today)
+        except Exception:
+            logger.exception("dashboard: error consultando KPIs en ClickHouse")
+            error = "No se han podido consultar los KPIs en ClickHouse."
+            summary = {"requests": None, "blocked": None, "unique_ips": None, "threats": None}
+
+    active_campaigns = 0
+    recent_campaigns: list[Campaign] = []
+    poll_states: list[dict[str, Any]] = []
+    if zone_ids:
+        active_campaigns = int(
+            session.exec(
+                select(func.count())
+                .select_from(Campaign)
+                .where(Campaign.zone_id.in_(zone_ids), Campaign.status.in_(("new", "analyzed")))
+            ).one()
+            or 0
+        )
+        recent_campaigns = list(
+            session.exec(
+                select(Campaign)
+                .where(Campaign.zone_id.in_(zone_ids))
+                .order_by(Campaign.started_at.desc())
+                .limit(5)
+            ).all()
+        )
+        domain_by_id = {z.cf_zone_id: z.domain for z in scope.all_zones}
+        states = session.exec(select(PollState).where(PollState.zone_id.in_(zone_ids))).all()
+        poll_states = sorted(
+            ({"domain": domain_by_id.get(s.zone_id, s.zone_id), "last_ts": s.last_ts} for s in states),
+            key=lambda item: item["domain"],
+        )
+
+    chart_url = "/api/stats/daily?" + urlencode({"days": 14, **scope.scope_params()})
+    return render(
+        request,
+        "dashboard.html",
+        {
+            "user": user,
+            "scope": scope,
+            "summary": summary,
+            "error": error,
+            "today": today,
+            "active_campaigns": active_campaigns,
+            "recent_campaigns": recent_campaigns,
+            "poll_states": poll_states,
+            "chart_url": chart_url,
+            "zone_domains": scope.zone_domains(),
+        },
+    )
+
+
+# --------------------------------------------------------------------------- events explorer
+
+
+def _events_context(scope: Scope, ch: Any, params: dict[str, str]) -> dict[str, Any]:
+    today = utcnow().date()
+    errors: list[str] = []
+
+    date_to, err = _parse_date(params.get("to"), today)
+    if err:
+        errors.append(err)
+    default_from = date_to - timedelta(days=1)
+    date_from, err = _parse_date(params.get("from"), default_from)
+    if err:
+        errors.append(err)
+    if date_from > date_to:
+        errors.append("La fecha 'desde' no puede ser posterior a 'hasta'.")
+    elif (date_to - date_from).days + 1 > queries.MAX_RANGE_DAYS:
+        errors.append(f"El rango máximo de búsqueda es de {queries.MAX_RANGE_DAYS} días.")
+
+    ip = (params.get("ip") or "").strip()[:100]
+    if ip:
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            errors.append("La IP introducida no es válida (IPv4 o IPv6).")
+
+    path = (params.get("path") or "").strip()[:200]
+    action = (params.get("action") or "").strip()[:60]
+    page = _parse_int(params.get("page")) or 1
+    page = max(1, page)
+
+    filters = queries.EventFilters(
+        date_from=date_from,
+        date_to=date_to,
+        zone_ids=scope.zone_ids,
+        ip=ip,
+        path=path,
+        action=action,
+    )
+    result: dict[str, Any] = {"items": [], "total": 0, "page": 1, "pages": 0, "page_size": queries.DEFAULT_PAGE_SIZE}
+    if not errors and scope.zone_ids:
+        if ch is None:
+            errors.append("ClickHouse no disponible: no se pueden consultar eventos.")
+        else:
+            try:
+                result = queries.search_events(ch, filters, page=page)
+            except Exception:
+                logger.exception("events: error consultando ClickHouse")
+                errors.append("Error al consultar los eventos en ClickHouse.")
+
+    base = {
+        "from": date_from.isoformat(),
+        "to": date_to.isoformat(),
+        "ip": ip,
+        "path": path,
+        "action": action,
+    }
+    prev_url: str | None = None
+    next_url: str | None = None
+    if result["pages"]:
+        if result["page"] > 1:
+            prev_url = "/events" + scope.qs(page=result["page"] - 1, **base)
+        if result["page"] < result["pages"]:
+            next_url = "/events" + scope.qs(page=result["page"] + 1, **base)
+
+    action_values = sorted(set(queries.ACTIONS) | ({action} if action else set()))
+    return {
+        "user": scope.user,
+        "scope": scope,
+        "filters": base,
+        "result": result,
+        "errors": errors,
+        "zone_domains": scope.zone_domains(),
+        "action_values": action_values,
+        "prev_url": prev_url,
+        "next_url": next_url,
+    }
+
+
+@router.get("/events")
+def events_page(
+    request: Request,
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    tenant = request.query_params.get("tenant", "")
+    zone = request.query_params.get("zone", "")
+    scope = _scope(session, user, tenant, zone)
+    ctx = _events_context(scope, ch, dict(request.query_params))
+    template = "partials/events_table.html" if request.headers.get("HX-Request") == "true" else "events.html"
+    return render(request, template, ctx)
+
+
+# --------------------------------------------------------------------------- campaigns
+
+
+@router.get("/campaigns")
+def campaigns_page(
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    status: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    scope = _scope(session, user, tenant, zone)
+    status_filter = status if status in CAMPAIGN_STATUSES else ""
+    campaigns: list[Campaign] = []
+    if scope.zone_ids:
+        stmt = select(Campaign).where(Campaign.zone_id.in_(scope.zone_ids))
+        if status_filter:
+            stmt = stmt.where(Campaign.status == status_filter)
+        campaigns = list(session.exec(stmt.order_by(Campaign.started_at.desc())).all())
+    return render(
+        request,
+        "campaigns.html",
+        {
+            "user": user,
+            "scope": scope,
+            "campaigns": campaigns,
+            "status_filter": status_filter,
+            "zone_domains": scope.zone_domains(),
+            "can_edit": user.role in ("admin", "analyst"),
+        },
+    )
+
+
+@router.get("/campaigns/{campaign_id}")
+def campaign_detail(
+    campaign_id: str,
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    scope = _scope(session, user, tenant, zone)
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None or campaign.zone_id not in _visible_zone_ids(scope):
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    analysis = session.exec(
+        select(AiAnalysis)
+        .where(AiAnalysis.campaign_id == campaign_id)
+        .order_by(AiAnalysis.created_at.desc(), AiAnalysis.id.desc())
+    ).first()
+    payload: dict[str, Any] | None = None
+    if analysis is not None:
+        try:
+            parsed = json.loads(analysis.payload)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except (TypeError, ValueError):
+            payload = None
+    domain_by_id = {z.cf_zone_id: z.domain for z in scope.all_zones}
+    return render(
+        request,
+        "campaign.html",
+        {
+            "user": user,
+            "scope": scope,
+            "campaign": campaign,
+            "domain": domain_by_id.get(campaign.zone_id, campaign.zone_id),
+            "analysis": analysis,
+            "payload": payload,
+            "can_edit": user.role in ("admin", "analyst"),
+            "manual_statuses": MANUAL_CAMPAIGN_STATUSES,
+            "zone_domains": domain_by_id,
+        },
+    )
+
+
+@router.post("/campaigns/{campaign_id}/status")
+def campaign_set_status(
+    campaign_id: str,
+    status: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    if status not in MANUAL_CAMPAIGN_STATUSES:
+        raise HTTPException(status_code=400, detail="Estado no válido")
+    scope = _scope(session, user, tenant, zone)
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None or campaign.zone_id not in _visible_zone_ids(scope):
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    campaign.status = status
+    session.add(campaign)
+    session.commit()
+    qs = scope.qs()
+    return RedirectResponse(f"/campaigns/{campaign_id}{qs}", status_code=303)
+
+
+# --------------------------------------------------------------------------- IoCs
+
+
+def _iocs_page(
+    request: Request,
+    session: Session,
+    user: User,
+    *,
+    error: str | None = None,
+    ok: str = "",
+    type_filter: str = "",
+    q: str = "",
+    form: dict[str, str] | None = None,
+    status_code: int = 200,
+):
+    stmt = select(Ioc)
+    if type_filter in IOC_TYPES:
+        stmt = stmt.where(Ioc.type == type_filter)
+    else:
+        type_filter = ""
+    q = q.strip()
+    if q:
+        stmt = stmt.where(Ioc.value.contains(q))
+    iocs = list(session.exec(stmt.order_by(Ioc.created_at.desc(), Ioc.id.desc())).all())
+    return render(
+        request,
+        "iocs.html",
+        {
+            "user": user,
+            "iocs": iocs,
+            "error": error,
+            "message": IOC_OK_MESSAGES.get(ok),
+            "type_filter": type_filter,
+            "q": q,
+            "form": form or {"type": "ip", "value": "", "source": "manual"},
+        },
+        status_code=status_code,
+    )
+
+
+@router.get("/iocs")
+def iocs_page(
+    request: Request,
+    type: str = "",
+    q: str = "",
+    ok: str = "",
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    return _iocs_page(request, session, user, ok=ok, type_filter=type, q=q)
+
+
+@router.post("/iocs")
+def iocs_create(
+    request: Request,
+    type: str = Form(""),
+    value: str = Form(""),
+    source: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    ioc_type = type.strip().lower()
+    ioc_value = value.strip()[:500]
+    ioc_source = source.strip().lower()
+    error: str | None = None
+    if ioc_type not in IOC_TYPES:
+        error = "Tipo de IoC no válido."
+    elif not ioc_value:
+        error = "El valor del IoC no puede estar vacío."
+    elif ioc_source not in IOC_SOURCES:
+        error = "Fuente de IoC no válida."
+    elif ioc_type == "ip":
+        try:
+            ioc_value = str(ipaddress.ip_address(ioc_value))
+        except ValueError:
+            error = "El valor no es una IP válida (IPv4 o IPv6)."
+    if error is None:
+        exists = session.exec(
+            select(Ioc).where(Ioc.type == ioc_type, Ioc.value == ioc_value, Ioc.source == ioc_source)
+        ).first()
+        if exists is not None:
+            error = "Ese IoC ya existe con el mismo tipo y fuente."
+    if error is not None:
+        return _iocs_page(
+            request,
+            session,
+            user,
+            error=error,
+            form={"type": ioc_type or "ip", "value": value.strip(), "source": ioc_source or "manual"},
+            status_code=400,
+        )
+    session.add(Ioc(type=ioc_type, value=ioc_value, source=ioc_source, created_at=utcnow()))
+    session.commit()
+    return RedirectResponse("/iocs?ok=created", status_code=303)
+
+
+@router.post("/iocs/{ioc_id}/delete")
+def iocs_delete(
+    ioc_id: int,
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    ioc = session.get(Ioc, ioc_id)
+    if ioc is None:
+        raise HTTPException(status_code=404, detail="IoC no encontrado")
+    session.delete(ioc)
+    session.commit()
+    return RedirectResponse("/iocs?ok=deleted", status_code=303)
+
+
+# --------------------------------------------------------------------------- users (admin)
+
+
+def _users_page(
+    request: Request,
+    session: Session,
+    user: User,
+    *,
+    error: str | None = None,
+    ok: str = "",
+    form: dict[str, str] | None = None,
+    status_code: int = 200,
+):
+    users = list(session.exec(select(User).order_by(User.username)).all())
+    tenants = list(session.exec(select(Tenant).order_by(Tenant.name)).all())
+    tenant_names = {t.id: t.name for t in tenants}
+    return render(
+        request,
+        "users.html",
+        {
+            "user": user,
+            "users": users,
+            "tenants": tenants,
+            "tenant_names": tenant_names,
+            "error": error,
+            "message": USER_OK_MESSAGES.get(ok),
+            "roles": ROLES,
+            "form": form or {"username": "", "role": "client", "tenant_id": ""},
+        },
+        status_code=status_code,
+    )
+
+
+@router.get("/admin/users")
+def users_page(
+    request: Request,
+    ok: str = "",
+    user: User = Depends(require_role("admin")),
+    session: Session = Depends(get_db),
+):
+    return _users_page(request, session, user, ok=ok)
+
+
+@router.post("/admin/users")
+def users_create(
+    request: Request,
+    username: str = Form(""),
+    password: str = Form(""),
+    role: str = Form(""),
+    tenant_id: str = Form(""),
+    user: User = Depends(require_role("admin")),
+    session: Session = Depends(get_db),
+):
+    username = username.strip()
+    role = role.strip().lower()
+    form = {"username": username, "role": role, "tenant_id": (tenant_id or "").strip()}
+    error: str | None = None
+    tenant_pk: int | None = None
+
+    if not USERNAME_RE.match(username):
+        error = "Usuario no válido: de 3 a 50 caracteres (letras, números, '.', '_' o '-')."
+    elif role not in ROLES:
+        error = "Rol no válido."
+    else:
+        error = _validate_password(password)
+    if error is None and role != "admin":
+        tenant_pk = _parse_int(tenant_id)
+        if tenant_pk is None or session.get(Tenant, tenant_pk) is None:
+            error = "Selecciona un tenant válido para este rol."
+    if error is None:
+        if session.exec(select(User).where(User.username == username)).first() is not None:
+            error = "Ya existe un usuario con ese nombre."
+    if error is not None:
+        return _users_page(request, session, user, error=error, form=form, status_code=400)
+
+    new_user = User(
+        username=username,
+        password_hash=hash_password(password),
+        role=role,
+        tenant_id=None if role == "admin" else tenant_pk,
+    )
+    session.add(new_user)
+    session.commit()
+    return RedirectResponse("/admin/users?ok=created", status_code=303)
+
+
+@router.post("/admin/users/{user_id}/password")
+def users_reset_password(
+    user_id: int,
+    request: Request,
+    password: str = Form(""),
+    user: User = Depends(require_role("admin")),
+    session: Session = Depends(get_db),
+):
+    target = session.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    error = _validate_password(password)
+    if error is not None:
+        return _users_page(request, session, user, error=error, status_code=400)
+    target.password_hash = hash_password(password)
+    session.add(target)
+    session.commit()
+    return RedirectResponse("/admin/users?ok=password", status_code=303)
+
+
+@router.post("/admin/users/{user_id}/delete")
+def users_delete(
+    user_id: int,
+    user: User = Depends(require_role("admin")),
+    session: Session = Depends(get_db),
+):
+    if user_id == user.id:
+        raise HTTPException(status_code=400, detail="No puedes eliminar tu propio usuario.")
+    target = session.get(User, user_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+    session.delete(target)
+    session.commit()
+    return RedirectResponse("/admin/users?ok=deleted", status_code=303)

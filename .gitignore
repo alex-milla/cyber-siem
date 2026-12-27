@@ -1,0 +1,8 @@
+# Secretos (tokens, .env) y artefactos locales: nunca versionar
+env/
+.env
+source/.venv/
+source/data/
+**/__pycache__/
+.pytest_cache/
+.scratch/

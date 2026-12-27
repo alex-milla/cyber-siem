@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Iniciar sesión{% endblock %}
+{% block body_class %}login-page{% endblock %}
+{% block content %}
+<div class="login-box card">
+  <h1 class="login-logo">SIEM<span>-LXC</span></h1>
+  <p class="muted">Consola de seguridad · acceso restringido</p>
+  <form method="post" action="/login" class="stack">
+    <input type="hidden" name="next" value="{{ next }}">
+    <label>Usuario
+      <input name="username" value="{{ username }}" autocomplete="username" required autofocus>
+    </label>
+    <label>Contraseña
+      <input name="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button type="submit" class="btn btn-primary">Entrar</button>
+  </form>
+  {% if error %}<p class="alert alert-error">{{ error }}</p>{% endif %}
+</div>
+{% endblock %}

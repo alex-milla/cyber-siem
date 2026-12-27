@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block title %}Eventos{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Eventos</h1>
+    <p class="muted">Rango máximo 31 días · fechas en UTC · el dominio se filtra con el selector superior.</p>
+  </div>
+</div>
+
+<form class="filters card" method="get" action="/events" hx-get="/events" hx-target="#events-table" hx-push-url="true">
+  {% for k, v in scope.scope_params().items() %}
+  <input type="hidden" name="{{ k }}" value="{{ v }}">
+  {% endfor %}
+  <label>Desde (UTC)
+    <input type="date" name="from" value="{{ filters['from'] }}">
+  </label>
+  <label>Hasta (UTC)
+    <input type="date" name="to" value="{{ filters['to'] }}">
+  </label>
+  <label>IP
+    <input type="text" name="ip" value="{{ filters['ip'] }}" placeholder="1.2.3.4 o 2001:db8::1" class="mono" maxlength="100">
+  </label>
+  <label>Path contiene
+    <input type="text" name="path" value="{{ filters['path'] }}" placeholder="/wp-login.php" class="mono" maxlength="200">
+  </label>
+  <label>Acción
+    <select name="action">
+      <option value="">Todas</option>
+      {% for a in action_values %}
+      <option value="{{ a }}" {{ 'selected' if filters['action'] == a }}>{{ a }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <div class="filter-actions">
+    <button type="submit" class="btn btn-primary">Filtrar</button>
+    <a class="btn" href="/events{{ scope.qs() }}">Limpiar</a>
+  </div>
+</form>
+
+<div id="events-table">
+  {% include "partials/events_table.html" %}
+</div>
+{% endblock %}

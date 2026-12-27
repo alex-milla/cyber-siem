@@ -1,0 +1,52 @@
+{% if errors %}
+<div class="alert alert-error">
+  {% for e in errors %}<div>{{ e }}</div>{% endfor %}
+</div>
+{% endif %}
+<div class="card">
+  <div class="table-meta">
+    <span><strong>{{ result['total']|num }}</strong> eventos · página {{ result['page'] }} de {{ result['pages'] if result['pages'] else 1 }} · {{ result['page_size'] }} por página</span>
+    <span class="pagination">
+      {% if prev_url %}
+      <a class="btn btn-sm" href="{{ prev_url }}" hx-get="{{ prev_url }}" hx-target="#events-table" hx-push-url="true">← Anterior</a>
+      {% endif %}
+      {% if next_url %}
+      <a class="btn btn-sm" href="{{ next_url }}" hx-get="{{ next_url }}" hx-target="#events-table" hx-push-url="true">Siguiente →</a>
+      {% endif %}
+    </span>
+  </div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Fecha (UTC)</th>
+          <th>Dominio</th>
+          <th>IP</th>
+          <th>País</th>
+          <th>ASN</th>
+          <th>Acción</th>
+          <th>Path</th>
+          <th>User-Agent</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ev in result['items'] %}
+        <tr>
+          <td class="mono nowrap">{{ ev.datetime|dt }}</td>
+          <td>{{ zone_domains.get(ev.zone_id, ev.zone_id) }}</td>
+          <td class="mono nowrap">{{ ev.client_ip }}</td>
+          <td>{{ ev.country }}</td>
+          <td class="small" title="AS{{ ev.asn }} {{ ev.asn_name }}">AS{{ ev.asn }}{% if ev.asn_name %} · {{ ev.asn_name }}{% endif %}</td>
+          <td><span class="badge action-badge">{{ ev.action or '—' }}</span></td>
+          <td class="mono path" title="{{ ev.path }}">{{ ev.path or '—' }}</td>
+          <td class="small ua" title="{{ ev.user_agent }}">{{ ev.user_agent or '—' }}</td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="8" class="empty">{% if errors %}Sin resultados.{% else %}No hay eventos para los filtros seleccionados.{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>

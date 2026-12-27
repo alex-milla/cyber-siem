@@ -1,0 +1,17 @@
+# Secretos y datos locales
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Entornos Python / cachés
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Salidas y temporales
+reports/out/
+.scratch/

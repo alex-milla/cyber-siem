@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Campañas{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Campañas</h1>
+    <p class="muted">Agrupaciones de alertas generadas por el motor de detección (fase 3).</p>
+  </div>
+</div>
+
+<div class="tabs" role="tablist" aria-label="Filtrar por estado">
+  <a class="tab {{ 'active' if not status_filter else '' }}" href="/campaigns{{ scope.qs() }}">Todas</a>
+  {% for st in ('new', 'analyzed', 'confirmed', 'false_positive') %}
+  <a class="tab {{ 'active' if status_filter == st else '' }}" href="/campaigns{{ scope.qs(status=st) }}">{{ STATUS_LABELS.get(st, st) }}</a>
+  {% endfor %}
+</div>
+
+<div class="card">
+  {% if campaigns %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Dominio</th>
+          <th>Inicio (UTC)</th>
+          <th>Fin (UTC)</th>
+          <th>Eventos</th>
+          <th>Severidad</th>
+          <th>Estado</th>
+          <th>Acciones</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for c in campaigns %}
+        <tr>
+          <td class="mono nowrap"><a href="/campaigns/{{ c.id }}">{{ c.id }}</a></td>
+          <td>{{ zone_domains.get(c.zone_id, c.zone_id) }}</td>
+          <td class="nowrap">{{ c.started_at|dt_short }}</td>
+          <td class="nowrap">{{ c.ended_at|dt_short }}</td>
+          <td>{{ c.event_count|num }}</td>
+          <td>{% if c.severity %}<span class="badge {{ SEVERITY_CSS.get(c.severity, '') }}">{{ SEVERITY_LABELS.get(c.severity, c.severity) }}</span>{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td><span class="badge {{ STATUS_CSS.get(c.status, '') }}">{{ STATUS_LABELS.get(c.status, c.status) }}</span></td>
+          <td class="nowrap">
+            <a class="btn btn-sm" href="/campaigns/{{ c.id }}">Ver</a>
+            <span class="btn btn-sm btn-disabled" title="El análisis con IA estará disponible en la fase 4">Analizar con IA</span>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">No hay campañas{% if status_filter %} con estado «{{ STATUS_LABELS.get(status_filter, status_filter) }}»{% endif %} en tu ámbito. El motor de detección (fase 3) creará las primeras a partir de los eventos ingeridos.</p>
+  {% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,15 @@
+general:
+  timezone: "Europe/Madrid"
+  retention_raw_days: 90
+
+tenancy:
+  default_tenant: "alex-proyectos"   # zonas nuevas sin mapeo explícito van aquí
+  zone_tenant_map: {}                # ej. {"otro-dominio.com": "cliente-futuro"}
+
+cloudflare:
+  poll_interval_min: 15              # retención Free corta: no bajar de 30
+  fetch_limit: 1000                  # page size por pasada
+  datasets: ["firewall", "http_agg"]
+  lookback_hours: 24                 # primera pasada / zona sin checkpoint
+  overlap_minutes: 10                # solape hacia atrás para no perder eventos con retraso
+  daily_stats_refresh_days: 2        # días UTC a recalcular (ayer y hoy) en daily_stats

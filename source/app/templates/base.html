@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}SIEM-LXC{% endblock %} · SIEM-LXC</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+  {% block head %}{% endblock %}
+</head>
+<body class="{% block body_class %}{% endblock %}">
+{% if user is defined and user %}
+<header class="topbar">
+  <a class="brand" href="/">SIEM<span>-LXC</span></a>
+  <nav class="nav" aria-label="Navegación principal">
+    <a href="/" class="{{ 'active' if request.url.path == '/' else '' }}">Dashboard</a>
+    <a href="/events" class="{{ 'active' if request.url.path.startswith('/events') else '' }}">Eventos</a>
+    <a href="/campaigns" class="{{ 'active' if request.url.path.startswith('/campaigns') else '' }}">Campañas</a>
+    {% if user.role in ('admin', 'analyst') %}
+    <a href="/iocs" class="{{ 'active' if request.url.path.startswith('/iocs') else '' }}">IoCs</a>
+    {% endif %}
+    {% if user.role == 'admin' %}
+    <a href="/admin/users" class="{{ 'active' if request.url.path.startswith('/admin/users') else '' }}">Usuarios</a>
+    {% endif %}
+  </nav>
+  {% if scope is defined and scope %}
+  {% set current_tenant = scope.selected_tenant.id if scope.selected_tenant else '' %}
+  {% set current_zone = scope.selected_zone.cf_zone_id if scope.selected_zone else '' %}
+  <form class="scope-form" method="get" action="{{ request.url.path }}" aria-label="Selector de tenant y dominio">
+    <label>Tenant
+      <select name="tenant" data-autosubmit>
+        {% if user.role == 'admin' %}
+        <option value="" {{ 'selected' if current_tenant == '' }}>Todos los tenants</option>
+        {% endif %}
+        {% for t in scope.tenants %}
+        <option value="{{ t.id }}" {{ 'selected' if current_tenant == t.id }}>{{ t.name }}</option>
+        {% endfor %}
+        {% if not scope.tenants %}
+        <option value="">—</option>
+        {% endif %}
+      </select>
+    </label>
+    <label>Dominio
+      <select name="zone" data-autosubmit>
+        <option value="" {{ 'selected' if current_zone == '' }}>Todos los dominios</option>
+        {% for z in scope.zones %}
+        <option value="{{ z.cf_zone_id }}" {{ 'selected' if current_zone == z.cf_zone_id }}>{{ z.domain }}</option>
+        {% endfor %}
+      </select>
+    </label>
+  </form>
+  {% endif %}
+  <div class="userbox">
+    <span class="user">{{ user.username }} <em>{{ ROLE_LABELS.get(user.role, user.role) }}</em></span>
+    <form method="post" action="/logout">
+      <button class="btn btn-sm" type="submit">Salir</button>
+    </form>
+  </div>
+</header>
+{% endif %}
+<main class="container {{ 'container-narrow' if not (user is defined and user) else '' }}">
+  {% if user is defined and user %}
+    {% if message is defined and message %}<div class="alert alert-ok">{{ message }}</div>{% endif %}
+    {% if error is defined and error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
+  {% endif %}
+  {% block content %}{% endblock %}
+</main>
+{% block scripts %}{% endblock %}
+</body>
+</html>
