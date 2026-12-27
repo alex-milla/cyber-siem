@@ -368,19 +368,33 @@ def campaigns_page(
     )
 
 
-@router.get("/campaigns/{campaign_id}")
-def campaign_detail(
-    campaign_id: str,
-    request: Request,
-    tenant: str = "",
-    zone: str = "",
-    user: User = Depends(current_user),
-    session: Session = Depends(get_db),
-    ch: Any = Depends(get_ch),
-):
+CAMPAIGN_OK_MESSAGES = {
+    "analyzed": "Análisis con IA completado.",
+}
+
+
+def _campaign_for_scope(session: Session, user: User, campaign_id: str, tenant: str, zone: str) -> tuple[Scope, Campaign]:
     scope = _scope(session, user, tenant, zone)
     campaign = session.get(Campaign, campaign_id)
     if campaign is None or campaign.zone_id not in _visible_zone_ids(scope):
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    return scope, campaign
+
+
+def _render_campaign_detail(
+    request: Request,
+    campaign_id: str,
+    scope: Scope,
+    user: User,
+    session: Session,
+    ch: Any,
+    *,
+    message: str | None = None,
+    error: str | None = None,
+    status_code: int = 200,
+):
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None:  # defensivo: no debería ocurrir tras validar el ámbito
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
 
     # Contexto agregado de la campaña (fase 3): top ASNs, paths, UAs, IoCs...
@@ -431,8 +445,76 @@ def campaign_detail(
             "manual_statuses": MANUAL_CAMPAIGN_STATUSES,
             "zone_domains": domain_by_id,
             "zone_meta": meta,
+            "message": message,
+            "error": error,
         },
+        status_code=status_code,
     )
+
+
+@router.get("/campaigns/{campaign_id}")
+def campaign_detail(
+    campaign_id: str,
+    request: Request,
+    tenant: str = "",
+    zone: str = "",
+    ok: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    return _render_campaign_detail(
+        request,
+        campaign_id,
+        scope,
+        user,
+        session,
+        ch,
+        message=CAMPAIGN_OK_MESSAGES.get(ok),
+    )
+
+
+@router.post("/campaigns/{campaign_id}/analyze")
+def campaign_analyze(
+    campaign_id: str,
+    request: Request,
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    """Lanza el análisis IA de la campaña (síncrono) y vuelve al detalle."""
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    if ch is None:
+        return _render_campaign_detail(
+            request,
+            campaign_id,
+            scope,
+            user,
+            session,
+            ch,
+            error="ClickHouse no disponible: no se puede analizar la campaña con IA.",
+            status_code=503,
+        )
+    from ai import router as ai_router
+
+    try:
+        ai_router.analyze_campaign(campaign_id, session=session, ch=ch)
+    except ai_router.AiError as exc:
+        logger.warning("campaign_analyze %s: %s", campaign_id, exc)
+        return _render_campaign_detail(
+            request,
+            campaign_id,
+            scope,
+            user,
+            session,
+            ch,
+            error=f"No se pudo analizar con IA: {exc}",
+            status_code=502,
+        )
+    return RedirectResponse(f"/campaigns/{campaign_id}{scope.qs(ok='analyzed')}", status_code=303)
 
 
 @router.post("/campaigns/{campaign_id}/status")

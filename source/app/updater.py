@@ -60,11 +60,11 @@ TERMINAL_STATES = ("success", "failed", "rolled_back")
 PROTECTED_NAMES = (".env", "data", "venv", ".venv", ".git", ".scratch")
 
 BACKUP_ITEMS = [
-    "app", "ingest", "detection", "deploy", "sql", "config", "tests",
+    "app", "ai", "ingest", "detection", "deploy", "sql", "config", "tests",
     "requirements.txt", "requirements-dev.txt", "pytest.ini",
     "install.sh", "VERSION", "README.md", "config_loader.py", ".env.example",
 ]
-REPLACE_DIRS = ("app", "ingest", "detection", "tests")
+REPLACE_DIRS = ("app", "ai", "ingest", "detection", "tests")
 
 Unit = Callable[..., subprocess.CompletedProcess]
 

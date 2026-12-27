@@ -1,0 +1,35 @@
+# Proveedores IA (OpenAI-compatible) y cadenas por tarea.
+# Regla de oro: las tareas automáticas nocturnas empiezan siempre por un
+# proveedor local; el público solo entra como fallback o bajo demanda.
+# Las claves se leen de variables de entorno (nunca se guardan aquí).
+providers:
+  unsloth-local:
+    base_url: "http://10.0.0.198:8888/v1"
+    api_key_env: "UNSLOTH_API_KEY"
+    privacy: local
+    models: ["sergiogmn/Qwen4-35B-A3B-Cyber", "Qwen3.8-27B", "Ministral-3-14B"]
+  orin:
+    base_url: "http://10.0.0.191:8080/v1"
+    api_key_env: "ORIN_API_KEY"
+    privacy: local
+    models: ["LFM3-1.7B"]
+  mistral-publico:
+    base_url: "https://api.mistral.ai/v1"
+    api_key_env: "MISTRAL_API_KEY"
+    privacy: public
+    redact: true
+    models: ["mistral-small-latest", "mistral-large-latest"]
+
+tasks:
+  triage_diario:
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-small-latest"]
+    temperature: 0.1
+  analisis_profundo:
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-large-latest"]
+    temperature: 0.2
+  resumen_informe:
+    chain: ["orin:LFM3-1.7B", "unsloth-local:Qwen3.8-27B"]
+    temperature: 0.3
+  consulta_adhoc:
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber"]
+    temperature: 0.2

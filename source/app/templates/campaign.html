@@ -81,7 +81,15 @@
     <p class="muted">El análisis guardado no contiene un payload JSON válido.</p>
     {% else %}
     <p class="muted">Sin análisis IA todavía.</p>
-    <p><span class="btn btn-disabled" title="El análisis con IA estará disponible en la fase 4">Analizar con IA</span></p>
+    {% endif %}
+    {% if can_edit %}
+    <form method="post" action="/campaigns/{{ campaign.id }}/analyze" class="ai-form">
+      {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+      <button class="btn btn-primary btn-sm" type="submit">{{ 'Re-analizar con IA' if analysis else 'Analizar con IA' }}</button>
+      <span class="muted small">Envía el contexto agregado de la campaña al proveedor IA configurado; puede tardar unos minutos.</span>
+    </form>
+    {% else %}
+    <p><span class="btn btn-disabled" title="Solo administradores o analistas pueden lanzar el análisis con IA">Analizar con IA</span></p>
     {% endif %}
   </section>
 </div>
