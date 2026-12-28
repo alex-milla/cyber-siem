@@ -14,6 +14,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 
 from app.migrations import ensure_schema
 from app.routers import ai_admin, ai_api, events_api, settings_admin, views
@@ -95,6 +96,8 @@ def create_app(*, secret_key: str | None = None, init_database: bool = True) -> 
     app.include_router(settings_admin.router)
     app.include_router(events_api.router, prefix="/api")
     app.include_router(ai_api.router, prefix="/api")
+    # Compresión gzip de respuestas (HTML/CSS/JS/ECharts; mínimo 500 bytes). Sin dependencias nuevas.
+    app.add_middleware(GZipMiddleware, minimum_size=500)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):

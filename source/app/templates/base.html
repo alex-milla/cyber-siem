@@ -1,78 +1,173 @@
+{% set theme = 'light' if request.cookies.get('siem_theme') == 'light' else 'dark' %}
+{% macro theme_toggle() -%}
+<button type="button" class="btn btn-sm theme-toggle" data-theme-toggle aria-label="Cambiar a tema {{ 'oscuro' if theme == 'light' else 'claro' }}" title="Cambiar tema claro/oscuro">
+  <span class="theme-to-light"><svg class="icon" aria-hidden="true"><use href="#i-sun"/></svg>Claro</span>
+  <span class="theme-to-dark"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg>Oscuro</span>
+</button>
+{%- endmacro %}
 <!doctype html>
-<html lang="es">
+<html lang="es" data-theme="{{ theme }}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}SIEM-LXC{% endblock %} · SIEM-LXC</title>
   <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/htmx.min.js" defer></script>
   <script src="/static/app.js" defer></script>
   {% block head %}{% endblock %}
 </head>
 <body class="{% block body_class %}{% endblock %}">
+<svg class="svg-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+  <symbol id="i-dashboard" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></symbol>
+  <symbol id="i-events" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/></symbol>
+  <symbol id="i-campaigns" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.6-2.9 8-7 9-4.1-1-7-4.4-7-9V6z"/><path d="M12 8v4M12 15.5h.01"/></symbol>
+  <symbol id="i-reports" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 16h6"/></symbol>
+  <symbol id="i-ask" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></symbol>
+  <symbol id="i-iocs" viewBox="0 0 24 24"><path d="M3 12l9-9h6v6l-9 9z"/><circle cx="15" cy="9" r="1.2"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20c0-3.3 2.7-6 6-6s6 2.7 6 6"/><path d="M16 5.5a3 3 0 0 1 0 5.8M17 14.2c2.4.7 4 2.9 4 5.8"/></symbol>
+  <symbol id="i-ai" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="1"/><rect x="3" y="13" width="18" height="7" rx="1"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/></symbol>
+  <symbol id="i-updates" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.3-4.3L4 8"/><path d="M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.3 4.3L20 16"/><path d="M20 20v-4h-4"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/><path d="M15 9l-3 3 3 3"/></symbol>
+</svg>
 {% if user is defined and user %}
-<header class="topbar">
-  <a class="brand" href="/">SIEM<span>-LXC</span></a>
-  <nav class="nav" aria-label="Navegación principal">
-    <a href="/" class="{{ 'active' if request.url.path == '/' else '' }}">Dashboard</a>
-    <a href="/events" class="{{ 'active' if request.url.path.startswith('/events') else '' }}">Eventos</a>
-    <a href="/campaigns" class="{{ 'active' if request.url.path.startswith('/campaigns') else '' }}">Campañas</a>
-    <a href="/reports" class="{{ 'active' if request.url.path.startswith('/reports') else '' }}">Informes</a>
-    <a href="/consultas" class="{{ 'active' if request.url.path.startswith('/consultas') else '' }}">Consultas IA</a>
-    {% if user.role in ('admin', 'analyst') %}
-    <a href="/iocs" class="{{ 'active' if request.url.path.startswith('/iocs') else '' }}">IoCs</a>
-    {% endif %}
-    {% if user.role == 'admin' %}
-    <a href="/admin/users" class="{{ 'active' if request.url.path.startswith('/admin/users') else '' }}">Usuarios</a>
-    <a href="/admin/ai" class="{{ 'active' if request.url.path.startswith('/admin/ai') else '' }}">IA / APIs</a>
-    <a href="/admin/settings" class="{{ 'active' if request.url.path.startswith('/admin/settings') else '' }}">Ajustes</a>
-    <a href="/admin/system" class="{{ 'active' if request.url.path.startswith('/admin/system') else '' }}">Sistema</a>
-    <a href="/admin/updates" class="{{ 'active' if request.url.path.startswith('/admin/updates') else '' }}">Actualizaciones</a>
-    {% endif %}
-  </nav>
-  {% if scope is defined and scope %}
-  {% set current_tenant = scope.selected_tenant.id if scope.selected_tenant else '' %}
-  {% set current_zone = scope.selected_zone.cf_zone_id if scope.selected_zone else '' %}
-  <form class="scope-form" method="get" action="{{ request.url.path }}" aria-label="Selector de tenant y dominio">
-    <label>Tenant
-      <select name="tenant" data-autosubmit>
-        {% if user.role == 'admin' %}
-        <option value="" {{ 'selected' if current_tenant == '' }}>Todos los tenants</option>
-        {% endif %}
-        {% for t in scope.tenants %}
-        <option value="{{ t.id }}" {{ 'selected' if current_tenant == t.id }}>{{ t.name }}</option>
-        {% endfor %}
-        {% if not scope.tenants %}
-        <option value="">—</option>
-        {% endif %}
-      </select>
-    </label>
-    <label>Dominio
-      <select name="zone" data-autosubmit>
-        <option value="" {{ 'selected' if current_zone == '' }}>Todos los dominios</option>
-        {% for z in scope.zones %}
-        <option value="{{ z.cf_zone_id }}" {{ 'selected' if current_zone == z.cf_zone_id }}>{{ z.domain }}</option>
-        {% endfor %}
-      </select>
-    </label>
-  </form>
-  {% endif %}
-  <div class="userbox">
-    <span class="version mono" title="Versión instalada">{{ APP_VERSION }}</span>
-    <span class="user">{{ user.username }} <em>{{ ROLE_LABELS.get(user.role, user.role) }}</em></span>
-    <form method="post" action="/logout">
-      <button class="btn btn-sm" type="submit">Salir</button>
-    </form>
-  </div>
-</header>
+<a class="skip-link" href="#content">Saltar al contenido</a>
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar" aria-label="Menú lateral">
+    <div class="sidebar-head">
+      <a class="brand" href="/" aria-label="SIEM-LXC, ir al dashboard">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <span class="brand-text">SIEM<span>-LXC</span></span>
+      </a>
+      <button type="button" class="icon-btn collapse-btn" id="sidebar-collapse" aria-controls="sidebar" aria-expanded="true" aria-label="Colapsar menú" title="Colapsar menú">
+        <svg class="icon" aria-hidden="true"><use href="#i-panel"/></svg>
+      </button>
+    </div>
+    <nav class="nav" aria-label="Navegación principal">
+      <div class="nav-group" data-nav-group="monitorizacion" data-collapsible>
+        <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-group-monitorizacion">
+          <span>Monitorización</span>
+          <svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+        <div class="nav-group-items" id="nav-group-monitorizacion">
+          <a href="/" data-label="Dashboard" aria-label="Dashboard" class="{{ 'active' if request.url.path == '/' else '' }}"{% if request.url.path == '/' %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-dashboard"/></svg><span class="nav-label">Dashboard</span>
+          </a>
+          <a href="/events" data-label="Eventos" aria-label="Eventos" class="{{ 'active' if request.url.path.startswith('/events') else '' }}"{% if request.url.path.startswith('/events') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-events"/></svg><span class="nav-label">Eventos</span>
+          </a>
+          <a href="/campaigns" data-label="Campañas" aria-label="Campañas" class="{{ 'active' if request.url.path.startswith('/campaigns') else '' }}"{% if request.url.path.startswith('/campaigns') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-campaigns"/></svg><span class="nav-label">Campañas</span>
+          </a>
+          <a href="/reports" data-label="Informes" aria-label="Informes" class="{{ 'active' if request.url.path.startswith('/reports') else '' }}"{% if request.url.path.startswith('/reports') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-reports"/></svg><span class="nav-label">Informes</span>
+          </a>
+          <a href="/consultas" data-label="Consultas IA" aria-label="Consultas IA" class="{{ 'active' if request.url.path.startswith('/consultas') else '' }}"{% if request.url.path.startswith('/consultas') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-ask"/></svg><span class="nav-label">Consultas IA</span>
+          </a>
+        </div>
+      </div>
+      {% if user.role in ('admin', 'analyst') %}
+      <div class="nav-group" data-nav-group="operacion">
+        <div class="nav-group-title"><span>Operación</span></div>
+        <div class="nav-group-items">
+          <a href="/iocs" data-label="IoCs" aria-label="IoCs" class="{{ 'active' if request.url.path.startswith('/iocs') else '' }}"{% if request.url.path.startswith('/iocs') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-iocs"/></svg><span class="nav-label">IoCs</span>
+          </a>
+        </div>
+      </div>
+      {% endif %}
+      {% if user.role == 'admin' %}
+      <div class="nav-group" data-nav-group="administracion" data-collapsible>
+        <button type="button" class="nav-group-head" aria-expanded="true" aria-controls="nav-group-administracion">
+          <span>Administración</span>
+          <svg class="icon chevron" aria-hidden="true"><use href="#i-chevron"/></svg>
+        </button>
+        <div class="nav-group-items" id="nav-group-administracion">
+          <a href="/admin/users" data-label="Usuarios" aria-label="Usuarios" class="{{ 'active' if request.url.path.startswith('/admin/users') else '' }}"{% if request.url.path.startswith('/admin/users') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-users"/></svg><span class="nav-label">Usuarios</span>
+          </a>
+          <a href="/admin/ai" data-label="IA / APIs" aria-label="IA / APIs" class="{{ 'active' if request.url.path.startswith('/admin/ai') else '' }}"{% if request.url.path.startswith('/admin/ai') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-ai"/></svg><span class="nav-label">IA / APIs</span>
+          </a>
+          <a href="/admin/settings" data-label="Ajustes" aria-label="Ajustes" class="{{ 'active' if request.url.path.startswith('/admin/settings') else '' }}"{% if request.url.path.startswith('/admin/settings') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span class="nav-label">Ajustes</span>
+          </a>
+          <a href="/admin/system" data-label="Sistema" aria-label="Sistema" class="{{ 'active' if request.url.path.startswith('/admin/system') else '' }}"{% if request.url.path.startswith('/admin/system') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-system"/></svg><span class="nav-label">Sistema</span>
+          </a>
+          <a href="/admin/updates" data-label="Actualizaciones" aria-label="Actualizaciones" class="{{ 'active' if request.url.path.startswith('/admin/updates') else '' }}"{% if request.url.path.startswith('/admin/updates') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-updates"/></svg><span class="nav-label">Actualizaciones</span>
+          </a>
+        </div>
+      </div>
+      {% endif %}
+    </nav>
+    <div class="sidebar-foot">
+      <span class="version mono" title="Versión instalada">{{ APP_VERSION }}</span>
+    </div>
+  </aside>
+  <div class="sidebar-overlay" id="sidebar-overlay"></div>
+  <div class="main-wrap">
+    <header class="topbar">
+      <button type="button" class="icon-btn nav-burger" id="sidebar-open" aria-controls="sidebar" aria-expanded="false" aria-label="Abrir menú" title="Abrir menú">
+        <svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg>
+      </button>
+      <nav class="breadcrumb" aria-label="Miga de pan">
+        <a href="/">Inicio</a><span class="sep" aria-hidden="true">/</span><span class="current">{{ self.title() }}</span>
+      </nav>
+      {% if scope is defined and scope %}
+      {% set current_tenant = scope.selected_tenant.id if scope.selected_tenant else '' %}
+      {% set current_zone = scope.selected_zone.cf_zone_id if scope.selected_zone else '' %}
+      <form class="scope-form" method="get" action="{{ request.url.path }}" aria-label="Selector de tenant y dominio">
+        <label>Tenant
+          <select name="tenant" data-autosubmit>
+            {% if user.role == 'admin' %}
+            <option value="" {{ 'selected' if current_tenant == '' }}>Todos los tenants</option>
+            {% endif %}
+            {% for t in scope.tenants %}
+            <option value="{{ t.id }}" {{ 'selected' if current_tenant == t.id }}>{{ t.name }}</option>
+            {% endfor %}
+            {% if not scope.tenants %}
+            <option value="">—</option>
+            {% endif %}
+          </select>
+        </label>
+        <label>Dominio
+          <select name="zone" data-autosubmit>
+            <option value="" {{ 'selected' if current_zone == '' }}>Todos los dominios</option>
+            {% for z in scope.zones %}
+            <option value="{{ z.cf_zone_id }}" {{ 'selected' if current_zone == z.cf_zone_id }}>{{ z.domain }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </form>
+      {% endif %}
+      <div class="userbox">
+        {{ theme_toggle() }}
+        <span class="user">{{ user.username }} <em>{{ ROLE_LABELS.get(user.role, user.role) }}</em></span>
+        <form method="post" action="/logout">
+          <button class="btn btn-sm" type="submit">Salir</button>
+        </form>
+      </div>
+    </header>
+    <main class="container" id="content">
+{% else %}
+<div class="auth-tools">{{ theme_toggle() }}</div>
+<main class="container container-narrow" id="content">
 {% endif %}
-<main class="container {{ 'container-narrow' if not (user is defined and user) else '' }}">
-  {% if user is defined and user %}
-    {% if message is defined and message %}<div class="alert alert-ok">{{ message }}</div>{% endif %}
-    {% if error is defined and error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
-  {% endif %}
+  {% if message is defined and message %}<div class="alert alert-ok">{{ message }}</div>{% endif %}
+  {% if error is defined and error %}<div class="alert alert-error">{{ error }}</div>{% endif %}
   {% block content %}{% endblock %}
 </main>
+{% if user is defined and user %}
+  </div>
+</div>
+{% endif %}
 {% block scripts %}{% endblock %}
 </body>
 </html>
