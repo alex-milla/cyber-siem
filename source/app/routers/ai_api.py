@@ -8,6 +8,10 @@ POST /api/ai/ask  {"question": "..."}
   - Consulta ad-hoc en lenguaje natural (cualquier rol autenticado, solo datos
     de su ámbito); encola un trabajo (`202`) y guarda la pregunta/respuesta en
     el historial del usuario al terminar.
+POST /api/ai/campaigns/{campaign_id}/agents/{agent_id}
+  - Encola un agente pequeño concreto (extractor_indicadores, osint_web, analista_campana).
+POST /api/ai/campaigns/{campaign_id}/chat  {"question": "...", "use_search": false}
+  - Añade una pregunta al chat append-only de la campaña y encola la respuesta.
 GET /api/ai/jobs/{job_id}            estado/progreso/resultado del trabajo
 POST /api/ai/jobs/{job_id}/cancel    cancela si aún está en cola
 """
@@ -24,9 +28,9 @@ from sqlmodel import Session
 
 from app.auth import current_user, require_role
 from app.deps import get_ch, get_db
-from app.models import Campaign, LlmJob, User
+from app.models import Campaign, CampaignChatMessage, LlmJob, User
 from app.scope import Scope, resolve_scope
-from app.timeutils import iso_z
+from app.timeutils import iso_z, utcnow
 
 logger = logging.getLogger("siem.web")
 
@@ -35,6 +39,11 @@ router = APIRouter()
 
 class AskBody(BaseModel):
     question: str = ""
+
+
+class ChatBody(BaseModel):
+    question: str = ""
+    use_search: bool = False
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -104,6 +113,71 @@ def ai_analyze_campaign(
     job = ai_jobs.enqueue_job(
         session, kind="analyze_campaign", target=campaign_id,
         params={"campaign_id": campaign_id, "user_id": user.id, "username": user.username},
+        requested_by=user.id, username=user.username,
+    )
+    return JSONResponse(status_code=202, content=_job_response(job))
+
+
+@router.post("/ai/campaigns/{campaign_id}/agents/{agent_id}")
+def ai_campaign_agent(
+    campaign_id: str,
+    agent_id: str,
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    """Encola un agente pequeño concreto sobre una campaña (202 + job)."""
+    from ai import agents as ai_agents
+    from ai import jobs as ai_jobs
+
+    scope = resolve_scope(session, user)
+    visible = {z.cf_zone_id for z in scope.all_zones}
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None or campaign.zone_id not in visible:
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    if agent_id not in ai_agents.AGENTS_BY_ID:
+        raise HTTPException(status_code=404, detail="Agente no encontrado")
+    if ch is None:
+        raise HTTPException(status_code=503, detail="ClickHouse no disponible")
+    job = ai_jobs.enqueue_job(
+        session, kind="run_agent", target=campaign_id,
+        params={"campaign_id": campaign_id, "agent_id": agent_id, "user_id": user.id, "username": user.username},
+        requested_by=user.id, username=user.username,
+    )
+    return JSONResponse(status_code=202, content=_job_response(job))
+
+
+@router.post("/ai/campaigns/{campaign_id}/chat")
+def ai_campaign_chat(
+    campaign_id: str,
+    body: ChatBody,
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    """Añade una pregunta al chat append-only de la campaña y encola la respuesta (202)."""
+    from ai import agents as ai_agents
+    from ai import jobs as ai_jobs
+
+    scope = resolve_scope(session, user)
+    visible = {z.cf_zone_id for z in scope.all_zones}
+    campaign = session.get(Campaign, campaign_id)
+    if campaign is None or campaign.zone_id not in visible:
+        raise HTTPException(status_code=404, detail="Campaña no encontrada")
+    try:
+        question = ai_agents.clean_chat_question(body.question)
+    except ai_agents.AgentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    msg = CampaignChatMessage(
+        campaign_id=campaign_id, role="user", author_user_id=int(user.id) if user.id is not None else None,
+        author_username=user.username, content=question, created_at=utcnow(),
+    )
+    session.add(msg)
+    session.commit()
+    session.refresh(msg)
+    job = ai_jobs.enqueue_job(
+        session, kind="campaign_chat", target=campaign_id,
+        params={"campaign_id": campaign_id, "message_id": msg.id, "use_search": bool(body.use_search),
+                "user_id": user.id, "username": user.username},
         requested_by=user.id, username=user.username,
     )
     return JSONResponse(status_code=202, content=_job_response(job))

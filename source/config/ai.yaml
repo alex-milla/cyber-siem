@@ -7,6 +7,8 @@ providers:
     base_url: "http://10.0.0.198:8888/v1"
     api_key_env: "UNSLOTH_API_KEY"
     privacy: local
+    # Unsloth Desktop puede ejecutar web_search en servidor (enable_tools + enabled_tools)
+    web_search: true
     models: ["sergiogmn/Qwen4-35B-A3B-Cyber", "Qwen3.8-27B", "Ministral-3-14B"]
   orin:
     base_url: "http://10.0.0.191:8080/v1"
@@ -27,6 +29,17 @@ tasks:
   analisis_profundo:
     chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-large-latest"]
     temperature: 0.2
+  extraccion_indicadores:
+    # Agente extractor: se ejecuta por trozos que caben en la ventana del modelo
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-small-latest"]
+    temperature: 0.1
+  osint_campania:
+    # Agente OSINT: requiere un perfil local con web_search activo
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber"]
+    temperature: 0.2
+  chat_campania:
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-small-latest"]
+    temperature: 0.3
   resumen_informe:
     chain: ["orin:LFM3-1.7B", "unsloth-local:Qwen3.8-27B"]
     temperature: 0.3

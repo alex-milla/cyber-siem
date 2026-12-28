@@ -1,0 +1,274 @@
+"""Tests web de agentes pequeños, chat append-only y guardado manual de IoCs (v0.0.0.9)."""
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+
+import pytest
+from sqlmodel import Session, select
+
+from ai import agents
+from app.models import AiAnalysis, AgentArtifact, CampaignChatMessage, Ioc
+from app.timeutils import utcnow
+from tests.web_fakes import build_web_env, wait_job
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    return build_web_env(tmp_path, monkeypatch)
+
+
+def _job_id(location: str) -> int:
+    m = re.search(r"[?&]job=(\d+)", location)
+    assert m, location
+    return int(m.group(1))
+
+
+EXTENDED_PAYLOAD = {
+    "verdict": "recon", "confidence": 0.85, "campaign_type": "sensitive_path_probe",
+    "framework_similarity": {"matches": ["escáneres clásicos"], "evidence": "paths /wp-config"},
+    "mitre_attack": ["T1083"], "severity": "media",
+    "narrative": "## Resumen\nSondeo de backups.",
+    "recommended_actions": ["Bloquear /wp-config backups"],
+    "false_positive_risk": "bajo",
+    "summary": "Sondeo de configuración de WordPress",
+    "indicators": [
+        {"type": "path", "value": "/wp-config.php.bak", "role": "target_path", "count": 12,
+         "confidence": 0.9, "source": "logs", "tags": ["backup"], "suggested_ioc": True},
+        {"type": "user_agent", "value": "ARTEX/1.0", "role": "user_agent", "count": 12,
+         "confidence": 0.7, "source": "logs", "tags": [], "suggested_ioc": True},
+    ],
+    "observed_evidence": [{"claim": "Sondeo de backups", "evidence": "12 eventos a /wp-config.php.*",
+                           "confidence": 0.9, "source": "logs"}],
+    "known_campaigns": [{"name": "scan-wp-config", "confidence": 0.8, "evidence": "path similar",
+                         "source_url": "https://example.test/report"}],
+    "osint_findings": [{"indicator": "/wp-config.php.bak", "summary": "visto en <script>alert(1)</script>",
+                        "source_url": "https://example.test/report", "source_title": "Reporte",
+                        "date": "2026-12-01", "known_campaign": "scan-wp-config", "confidence": 0.8,
+                        "verified": True}],
+    "mitre_details": [{"id": "T1083", "tactic": "Discovery", "evidence": "enumeración de archivos"}],
+    "limitations": ["Sin method/status en los logs de firewall"],
+    "ioc_candidates": [{"type": "path", "value": "/wp-config.php.bak", "confidence": 0.9,
+                        "reason": "backup de configuración"}],
+    "hunting_ideas": ["Buscar peticiones 200 a /wp-config.php.* en los últimos 7 días"],
+    "osint_status": "ok",
+    "coverage": {"events_total": 25, "events_sampled": 25, "sample_strategy": "todos"},
+}
+
+
+# --------------------------------------------------------------------------- UI
+
+
+def test_ui_agentes_chat_y_guardado_ioc_por_rol(env):
+    cid = env.campaigns["net"]
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    html = r.text
+    for agent_id in ("extractor_indicadores", "osint_web", "analista_campana"):
+        assert f'action="/campaigns/{cid}/agents/{agent_id}"' in html
+    assert f'action="/campaigns/{cid}/analyze"' in html
+    assert f'action="/campaigns/{cid}/chat"' in html
+    assert 'id="chat"' in html and "Chat de ampliación" in html
+    assert "Agentes IA (a petición)" in html and "Extraer indicadores" in html
+    assert "Buscar en campañas conocidas" in html and "Generar informe" in html
+
+    # Cliente: sin botones de escritura (ni analyze/agents/chat/iocs)
+    env.login("client")
+    cli_cid = env.campaigns["cli"]
+    r = env.client.get(f"/campaigns/{cli_cid}")
+    assert r.status_code == 200
+    html = r.text
+    assert f'action="/campaigns/{cli_cid}/agents/' not in html
+    assert f'action="/campaigns/{cli_cid}/analyze"' not in html
+    assert f'action="/campaigns/{cli_cid}/chat"' not in html
+    assert "Solo administradores o analistas pueden lanzar el análisis con IA" in html
+    assert "Solo administradores y analistas pueden escribir en el chat" in html
+
+
+def test_render_informe_ampliado_y_payload_antiguo(env):
+    cid = env.campaigns["net"]
+    with Session(env.engine) as s:
+        s.add(AiAnalysis(
+            campaign_id=cid, provider="unsloth-local", model="nemotron",
+            verdict="recon", confidence=0.85,
+            payload=json.dumps(EXTENDED_PAYLOAD, ensure_ascii=False), created_at=utcnow(),
+        ))
+        s.commit()
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    html = r.text
+    assert "Sondeo de configuración de WordPress" in html
+    assert "Evidencia observada" in html and "MITRE ATT&amp;CK con evidencia" in html
+    assert "Limitaciones" in html and "Sin method/status en los logs de firewall" in html
+    assert "IoCs candidatos (guardado manual)" in html and "Guardar IoC" in html
+    assert f'action="/campaigns/{cid}/iocs"' in html
+    assert 'name="type" value="path_pattern"' in html
+    assert 'name="type" value="user_agent"' in html
+    assert "OSINT y campañas conocidas" in html and "https://example.test/report" in html
+    # El HTML de un hallazgo OSINT se escapa
+    assert "<script>alert(1)</script>" not in html and "&lt;script&gt;" in html
+    # El análisis antiguo (ya existente en el entorno) sigue renderizando sin error
+    old = env.client.get(f"/campaigns/{env.campaigns['aie']}")
+    assert old.status_code == 200 and "Análisis IA" in old.text
+
+
+# --------------------------------------------------------------------------- jobs de agentes / API
+
+
+def test_run_agent_job_permisos_y_api(env, monkeypatch):
+    cid = env.campaigns["net"]
+    seen: list[tuple] = []
+
+    def fake_single(agent_id, campaign_id, **kwargs):
+        seen.append((agent_id, campaign_id))
+        return {"agent_id": agent_id, "artifact_id": 1, "status": "ok", "indicators": 2,
+                "provider": "fake", "model": "m"}
+
+    monkeypatch.setattr(agents, "run_single_agent", fake_single)
+    env.login("analyst")
+    r = env.client.post(f"/campaigns/{cid}/agents/extractor_indicadores")
+    assert r.status_code == 303
+    loc = r.headers["location"]
+    assert loc.startswith(f"/campaigns/{cid}?") and "ok=agent_queued" in loc and loc.endswith("#agentes")
+    job = wait_job(env.client, _job_id(loc))
+    assert job["status"] == "done" and job["kind"] == "run_agent"
+    assert job["result"]["agent_id"] == "extractor_indicadores" and job["result"]["indicators"] == 2
+    assert seen == [("extractor_indicadores", cid)]
+
+    assert env.client.post(f"/campaigns/{cid}/agents/no-existe").status_code == 404
+    other = env.campaigns["cli"]
+    assert env.client.post(f"/campaigns/{other}/agents/extractor_indicadores").status_code == 404
+    env.ch_available = False
+    r = env.client.post(f"/campaigns/{cid}/agents/extractor_indicadores")
+    assert r.status_code == 503 and "ClickHouse no disponible" in r.text
+    env.ch_available = True
+
+    # API JSON
+    env.client.cookies.clear()
+    assert env.client.post(f"/api/ai/campaigns/{cid}/agents/extractor_indicadores").status_code == 401
+    env.login("client")
+    assert env.client.post(f"/api/ai/campaigns/{cid}/agents/extractor_indicadores").status_code == 403
+    env.login("analyst")
+    assert env.client.post(f"/api/ai/campaigns/{other}/agents/extractor_indicadores").status_code == 404
+    assert env.client.post(f"/api/ai/campaigns/{cid}/agents/no-existe").status_code == 404
+    r = env.client.post(f"/api/ai/campaigns/{cid}/agents/osint_web")
+    assert r.status_code == 202 and r.json()["poll_url"].startswith("/api/ai/jobs/")
+    job = wait_job(env.client, r.json()["job_id"])
+    assert job["status"] == "done" and job["result"]["agent_id"] == "osint_web"
+    env.login("client")
+    assert env.client.post(f"/campaigns/{cid}/agents/extractor_indicadores").status_code == 403
+
+
+# --------------------------------------------------------------------------- chat append-only
+
+
+def _fake_chat_reply(record: list | None = None):
+    def fake(campaign_id, message_id, *, session, ch, config=None, use_search=False, **kwargs):
+        msg = session.get(CampaignChatMessage, message_id)
+        if record is not None:
+            record.append((campaign_id, msg.content, use_search))
+        assistant = CampaignChatMessage(
+            campaign_id=campaign_id, role="assistant", author_username="IA",
+            content=f"Respuesta a: {msg.content}", provider="fake-local", model="m",
+            sources_json=json.dumps({"sources": ["logs ClickHouse"], "contradicts_previous": False,
+                                     "correction_note": "", "used_logs": 3, "web_search": bool(use_search)}),
+            created_at=utcnow(),
+        )
+        session.add(assistant)
+        session.commit()
+        session.refresh(assistant)
+        return assistant
+    return fake
+
+
+def test_chat_post_encola_job_append_only_permisos_y_api(env, monkeypatch):
+    cid = env.campaigns["net"]
+    record: list = []
+    monkeypatch.setattr(agents, "run_campaign_chat_reply", _fake_chat_reply(record))
+    env.login("analyst")
+    r = env.client.post(f"/campaigns/{cid}/chat", data={"question": "  ¿Qué UA usó 1.2.3.4?  "})
+    assert r.status_code == 303
+    loc = r.headers["location"]
+    assert loc.startswith(f"/campaigns/{cid}?") and "ok=chat_queued" in loc and loc.endswith("#chat")
+    job = wait_job(env.client, _job_id(loc))
+    assert job["status"] == "done" and job["kind"] == "campaign_chat"
+    assert job["result"]["role"] == "assistant" and job["result"]["campaign_id"] == cid
+    assert record == [(cid, "¿Qué UA usó 1.2.3.4?", False)]
+
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "¿Qué UA usó 1.2.3.4?" in r.text and "Respuesta a: ¿Qué UA usó 1.2.3.4?" in r.text
+
+    # Segunda pregunta con búsqueda web: se añade al final sin tocar lo anterior
+    r = env.client.post(f"/campaigns/{cid}/chat", data={"question": "¿Y campañas conocidas?", "use_search": "1"})
+    assert r.status_code == 303
+    wait_job(env.client, _job_id(r.headers["location"]))
+    assert record[-1] == (cid, "¿Y campañas conocidas?", True)
+    with Session(env.engine) as s:
+        rows = list(s.exec(select(CampaignChatMessage).where(CampaignChatMessage.campaign_id == cid)
+                           .order_by(CampaignChatMessage.id)).all())
+        assert [m.role for m in rows] == ["user", "assistant", "user", "assistant"]
+        assert rows[0].content == "¿Qué UA usó 1.2.3.4?" and rows[1].content.startswith("Respuesta a:")
+
+    # Validaciones y permisos HTML
+    r = env.client.post(f"/campaigns/{cid}/chat", data={"question": "   "})
+    assert r.status_code == 400 and "Escribe una pregunta" in r.text
+    r = env.client.post(f"/campaigns/{cid}/chat", data={"question": "x" * 2001})
+    assert r.status_code == 400
+    other = env.campaigns["cli"]
+    assert env.client.post(f"/campaigns/{other}/chat", data={"question": "hola"}).status_code == 404
+    env.login("client")
+    assert env.client.post(f"/campaigns/{cid}/chat", data={"question": "hola"}).status_code == 403
+
+    # API JSON
+    env.login("analyst")
+    assert env.client.post(f"/api/ai/campaigns/{cid}/chat", json={"question": ""}).status_code == 400
+    assert env.client.post(f"/api/ai/campaigns/{other}/chat", json={"question": "hola"}).status_code == 404
+    r = env.client.post(f"/api/ai/campaigns/{cid}/chat", json={"question": "Pregunta API", "use_search": True})
+    assert r.status_code == 202
+    job = wait_job(env.client, r.json()["job_id"])
+    assert job["status"] == "done" and job["kind"] == "campaign_chat"
+    assert record[-1] == (cid, "Pregunta API", True)
+    env.client.cookies.clear()
+    assert env.client.post(f"/api/ai/campaigns/{cid}/chat", json={"question": "hola"}).status_code == 401
+    env.login("client")
+    assert env.client.post(f"/api/ai/campaigns/{cid}/chat", json={"question": "hola"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- guardado manual de IoC
+
+
+def test_guardar_ioc_manual_desde_campana(env):
+    cid = env.campaigns["net"]
+    with Session(env.engine) as s:
+        s.add(AiAnalysis(
+            campaign_id=cid, provider="u", model="m", verdict="recon", confidence=0.8,
+            payload=json.dumps(EXTENDED_PAYLOAD, ensure_ascii=False), created_at=utcnow(),
+        ))
+        s.commit()
+    env.login("analyst")
+    # IP normalizada (IPv6) y fuente ai
+    r = env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "2001:0db8::0001"})
+    assert r.status_code == 303 and "ok=ioc_saved" in r.headers["location"]
+    with Session(env.engine) as s:
+        rows = list(s.exec(select(Ioc).where(Ioc.source == "ai")).all())
+        assert len(rows) == 1 and rows[0].type == "ip" and rows[0].value == "2001:db8::1"
+    # Duplicado: no falla y avisa
+    r = env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "2001:db8::1"})
+    assert r.status_code == 303 and "ok=ioc_exists" in r.headers["location"]
+    with Session(env.engine) as s:
+        assert len(s.exec(select(Ioc).where(Ioc.source == "ai")).all()) == 1
+    # path_pattern y user_agent
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "path_pattern", "value": "/wp-config.php.bak"}).status_code == 303
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "user_agent", "value": "ARTEX/1.0"}).status_code == 303
+    # Validaciones
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "country", "value": "RU"}).status_code == 400
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "no-es-ip"}).status_code == 400
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "  "}).status_code == 400
+    # Aislamiento y permisos
+    assert env.client.post(f"/campaigns/{env.campaigns['cli']}/iocs", data={"type": "ip", "value": "1.2.3.4"}).status_code == 404
+    env.login("client")
+    assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "1.2.3.4"}).status_code == 403

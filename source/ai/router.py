@@ -29,7 +29,13 @@ import yaml
 
 from ai.client import AiProvider
 from ai.sanitizer import sanitize
-from ai.schemas import CampaignAnalysis, TriageSummary
+from ai.schemas import (
+    CampaignAnalysis,
+    ChatReply,
+    ChunkExtraction,
+    OsintReport,
+    TriageSummary,
+)
 from app.timeutils import ch_param, ensure_utc, iso_z, utcnow
 from config_loader import BASE_DIR, load_env
 
@@ -41,37 +47,95 @@ ASK_TASK = "consulta_adhoc"
 MAX_QUESTION_LENGTH = 1000
 SNAPSHOT_DAYS = 7
 MAX_SNAPSHOT_ZONES = 50
+EXTRACT_TASK = "extraccion_indicadores"
+OSINT_TASK = "osint_campania"
+CHAT_TASK = "chat_campania"
 TASK_SCHEMAS: dict[str, type] = {
     ANALYSIS_TASK: CampaignAnalysis,
+    EXTRACT_TASK: ChunkExtraction,
+    OSINT_TASK: OsintReport,
+    CHAT_TASK: ChatReply,
     TRIAGE_TASK: TriageSummary,
 }
 
-SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás el contexto
-agregado de una campaña de eventos de seguridad de un SIEM (JSON). Tu tarea:
+EXTRACT_SYSTEM_PROMPT = """Eres un analista SOC especializado en extraer indicadores de logs de firewall/WAF.
+Recibirás un trozo de la evidencia de una campaña (JSON): agregados o eventos crudos.
+Extrae la MÁXIMA información útil y verificable, sin inventar nada:
 
-1. Clasifica el veredicto, tipo de campaña y severidad.
-2. Compara con TTPs conocidos de frameworks ofensivos agénticos (ARTEX, Cairn,
-   HexStrike, PentAGI, Agent Zero) y de escáneres clásicos. Señala similitudes
-   SOLO si hay evidencia en los datos (UA explícito, paths en fases, pools
-   residenciales rotando ASN, cadencia de requests).
-3. Mapea a tácticas/técnicas de MITRE ATT&CK (IDs concretos).
-4. NO afirmes nada que no esté soportado por los datos. Usa confidence honesto.
-5. Si el contexto es insuficiente, verdict = "unknown" y confidence bajo.
+1. Indicadores observados en los logs: IPs, ASNs, países, dominios, paths, user-agents,
+   métodos, acciones WAF. Usa SOLO valores que aparezcan en el trozo.
+2. Para cada indicador: tipo (ip, asn, domain, path, user_agent, country, method, other),
+   valor exacto, rol probable (scanner_ip, target_path, user_agent, benign_infra, unknown),
+   conteo si aparece en los datos, confianza 0-1, etiquetas y notas.
+   Marca suggested_ioc=true solo si realmente es candidato a bloqueo/detección (no ASN/UA legítimos obvios).
+3. Comportamiento observable: cadencia, concentración de paths, UA raro, rotación de IPs/ASN,
+   patrones de enumeración, etc., siempre con cifras del trozo.
+4. Limitaciones: si faltan method/status/cuerpo, dilo; no los inventes.
 
-Responde EXCLUSIVAMENTE con JSON válido con este esquema:
-{verdict, confidence, campaign_type, framework_similarity: {matches, evidence},
- mitre_attack, severity, narrative, recommended_actions, false_positive_risk}
+Responde EXCLUSIVAMENTE con JSON válido:
+{summary, indicators: [{type, value, role, count, first_seen, last_seen, confidence, source:"logs", tags, suggested_ioc, notes}], behaviors: [texto], evidence: [{claim, evidence, confidence, source:"logs"}], limitations: [texto]}"""
 
-Valores permitidos:
-- verdict: malicious_scan | brute_force | credential_stuffing | recon | benign | unknown
-- confidence: número entre 0 y 1
-- severity: baja | media | alta | critica
-- false_positive_risk: bajo | medio | alto
-- campaign_type: texto corto en snake_case
-- narrative: explicación en español (Markdown básico: párrafos, listas, **negrita**, `código`)
-- framework_similarity.matches: lista de frameworks/escáneres con similitud demostrada
-- mitre_attack: lista de IDs de técnica (p. ej. T1110, T1595.002)
-- recommended_actions: lista de acciones concretas recomendadas"""
+OSINT_SYSTEM_PROMPT = """Eres un analista de threat intelligence. Recibirás indicadores extraídos de una campaña
+(JSON) y tienes disponible la herramienta web_search del servidor para buscar en internet.
+Objetivo: saber si esos indicadores se han utilizado en campañas o escáneres conocidos.
+
+Reglas:
+- Usa web_search (máximo 6 búsquedas) con consultas específicas: path exacto + dominio/palabra clave,
+  fragmento de user-agent, IP + ASN, ASN + abuso. No incluyas nombres de tenant ni datos internos.
+- Basa cada afirmación en una fuente con URL. Si no encuentras fuente, no lo presentes como verificado.
+- Un hallazgo debe indicar el indicador, la consulta, el resumen, source_url, source_title, fecha si se
+  conoce, known_campaign si se identifica una campaña concreta, confidence 0-1 y verified=true solo si
+  hay source_url que lo respalde.
+- Separa hechos con fuente de hipótesis; si la búsqueda no devuelve nada relevante, dilo.
+
+Responde EXCLUSIVAMENTE con JSON válido:
+{status:"ok", queries:[texto], findings:[{indicator, query, summary, source_url, source_title, date, known_campaign, confidence, verified}], known_campaigns:[{name, confidence, evidence, source_url}], summary, limitations:[texto]}"""
+
+CHAT_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Mantienes una conversación con un analista
+para ampliar el análisis de una campaña concreta de su SIEM.
+
+Recibirás un JSON con: pregunta, informe_actual (último análisis), indicadores_extraidos, osint,
+historial (mensajes anteriores) y logs_relevantes recuperados de ClickHouse para esta pregunta.
+
+Reglas:
+- Responde en español, claro y útil (Markdown básico: párrafos, listas, **negrita**, `código`).
+- Usa SOLO los datos del JSON (logs, informe, indicadores, OSINT, historial). Si no hay datos suficientes,
+  dilo explícitamente; no inventes cifras ni indicadores.
+- Cita cifras y valores concretos cuando existan (IPs, paths, user-agents, ASNs, eventos).
+- Cada afirmación debe distinguir si viene de logs, informe previo u OSINT.
+- No modifiques ni borres conclusiones anteriores: si tu respuesta contradice o matiza algo dicho antes,
+  pon contradicts_previous=true y explica la corrección en correction_note (el sistema añadirá el matiz
+  como mensaje nuevo sin borrar lo anterior).
+- sources: URLs o referencias internas (ej. "logs ClickHouse", "informe", "OSINT <url>") que respalden la respuesta.
+
+Responde EXCLUSIVAMENTE con JSON válido:
+{answer, contradicts_previous: bool, correction_note, sources: [texto]}"""
+
+SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás un JSON con la evidencia
+de una campaña (logs agregados, indicadores extraídos y hallazgos OSINT con fuentes). Redacta un
+INFORME COMPLETO y útil para un analista SOC, basado en evidencia:
+
+1. `summary`: resumen ejecutivo breve de qué ha pasado y qué indica.
+2. `verdict` (malicious_scan | brute_force | credential_stuffing | recon | benign | unknown),
+   `confidence` (0-1), `campaign_type` (snake_case), `severity` (baja|media|alta|critica),
+   `false_positive_risk` (bajo|medio|alto).
+3. `indicators`: tabla estructurada de indicadores observados (tipo, valor, rol, conteo, confianza,
+   fuente logs/osint, etiquetas, suggested_ioc). Incluye IPs, ASNs, user-agents, paths y países relevantes.
+4. `observed_evidence`: afirmaciones concretas con su evidencia y cifras (no frases genéricas).
+5. `known_campaigns` y `osint_findings`: solo hallazgos OSINT con URL/fecha; si no hay OSINT, vacíos.
+   `osint_status`: ok | unavailable | error | skipped.
+6. `mitre_attack` (IDs) y `mitre_details` (id, tactic, evidence) justificados con la evidencia.
+7. `framework_similarity`: similitud con ARTEX, Cairn, HexStrike, PentAGI, Agent Zero o escáneres
+   clásicos SOLO si hay evidencia (UA, paths, rotación ASN, cadencia).
+8. `ioc_candidates`: indicadores accionables para bloquear/vigilar (type, value, confidence, reason).
+9. `hunting_ideas`: consultas o comprobaciones concretas que el analista puede hacer.
+10. `recommended_actions`: acciones concretas priorizadas.
+11. `narrative`: explicación en español en Markdown (párrafos, listas, **negrita**, `código`) con
+    hipótesis claramente separadas de los hechos y sin inventar nada.
+12. `limitations`: qué no se puede saber con los logs disponibles (p. ej. method/status/cuerpo ausentes).
+
+Usa `coverage` con la cobertura de eventos/trozos recibida. Si la evidencia es insuficiente, verdict="unknown".
+Responde EXCLUSIVAMENTE con JSON válido con todos los campos anteriores (los de texto en español)."""
 
 TRIAGE_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás el contexto
 agregado de una campaña detectada por un SIEM (JSON). Priorízala para triaje:
@@ -240,6 +304,7 @@ def run_task(
             "profile_id": res.get("profile_id"), "provider_kind": res.get("provider_kind"),
             "clipped": res.get("clipped", False), "notice": res.get("notice", ""),
             "max_tokens": res.get("max_tokens"), "window": res.get("window"),
+            "tools_used": bool(res.get("tools_used", False)),
         }
     chain, temperature, providers_cfg = _prepare_chain(task, config)
     schema = validators.get(task)
@@ -316,53 +381,31 @@ def analyze_campaign(
     session: Any = None,
     ch: Any = None,
     config: dict[str, Any] | None = None,
+    use_osint: bool = True,
+    progress_cb: Any = None,
+    should_stop: Any = None,
 ) -> Any:
-    """Analiza una campaña con la cadena IA, guarda AiAnalysis y la marca `analyzed` si era nueva."""
+    """Pipeline de agentes de una campaña: evidencia → extractor → OSINT → informe.
+
+    Guarda `AiAnalysis` y marca la campaña `analyzed` si estaba `new`. Mantiene la
+    firma histórica `(campaign_id, session, ch, config)` para la web/API/CLI/tests.
+    """
     from app.db import get_sqlite_session
-    from app.models import AiAnalysis, Campaign
-    from detection.correlation import build_campaign_context
+    from ai import agents
 
     own_session = session is None
     session = session or get_sqlite_session()
     try:
-        campaign = session.get(Campaign, campaign_id)
-        if campaign is None:
-            raise AiError(f"Campaña no encontrada: {campaign_id}")
-        try:
-            context = build_campaign_context(campaign_id, session=session, ch=ch)
-        except Exception as exc:  # noqa: BLE001
-            raise AiError(f"No se pudo construir el contexto de la campaña: {type(exc).__name__}: {exc}") from exc
-        result = run_task(
-            ANALYSIS_TASK,
-            SYSTEM_PROMPT,
-            json.dumps(context, ensure_ascii=False),
-            TASK_SCHEMAS,
-            config=config,
+        return agents.analyze_campaign(
+            campaign_id, session=session, ch=ch, config=config, use_osint=use_osint,
+            progress_cb=progress_cb, should_stop=should_stop,
         )
-        validated = result["validated"]
-        if not isinstance(validated, CampaignAnalysis):
-            raise AiError("La tarea de análisis no ha devuelto un CampaignAnalysis")
-        payload = validated.model_dump()
-        analysis = AiAnalysis(
-            campaign_id=campaign_id,
-            provider=str(result["provider"]),
-            model=str(result["model"]),
-            verdict=validated.verdict,
-            confidence=float(validated.confidence),
-            payload=json.dumps(payload, ensure_ascii=False),
-            created_at=utcnow(),
-        )
-        session.add(analysis)
-        # Solo pasa a "analyzed" si estaba nueva; confirmadas / FP se respetan
-        if campaign.status == "new":
-            campaign.status = "analyzed"
-            session.add(campaign)
-        session.commit()
-        session.refresh(analysis)
-        return analysis
     finally:
         if own_session:
-            session.close()
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def triage_campaigns(

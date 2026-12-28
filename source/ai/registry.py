@@ -44,7 +44,10 @@ from config_loader import BASE_DIR
 logger = logging.getLogger("siem.ai.registry")
 
 TASKS_CATALOG: list[tuple[str, str]] = [
-    ("analisis_profundo", "Análisis de campaña (botón «Analizar con IA»)"),
+    ("analisis_profundo", "Informe de campaña · agente analista"),
+    ("extraccion_indicadores", "Extracción de indicadores de logs (agente, por trozos)"),
+    ("osint_campania", "Investigación OSINT con búsqueda web (agente)"),
+    ("chat_campania", "Chat de ampliación de campaña (agente)"),
     ("triage_diario", "Triaje diario de campañas (siem-triage 06:15)"),
     ("resumen_informe", "Resumen ejecutivo del informe semanal"),
     ("consulta_adhoc", "Consultas ad-hoc en lenguaje natural (/consultas)"),
@@ -175,6 +178,7 @@ def seed_from_yaml_if_empty(session: Any) -> bool:
             context_tokens=0,
             timeout=int(pcfg.get("timeout") or 300),
             is_default=not profiles,
+            web_search=bool(pcfg.get("web_search")) or "unsloth" in pname.lower(),
             created_at=now,
             updated_at=now,
         )
@@ -216,8 +220,45 @@ def seed_from_yaml_if_empty(session: Any) -> bool:
     return True
 
 
+def ensure_agent_tasks(session: Any) -> None:
+    """Crea las filas de tarea que falten (p. ej. tras actualizar a v0.0.0.9).
+
+    Usa la cadena de `analisis_profundo` (o el perfil predeterminado) y, para OSINT,
+    adelanta los perfiles con `web_search` activo. No pisa cadenas existentes.
+    """
+    from app.models import LlmProfile, LlmTaskConfig
+
+    existing = {str(r.task) for r in session.exec(select(LlmTaskConfig)).all()}
+    # Solo las tareas nuevas de agentes; las históricas sin cadena siguen cayendo
+    # al perfil predeterminado (comportamiento previo).
+    missing = [task for task in ("extraccion_indicadores", "osint_campania", "chat_campania")
+               if task not in existing]
+    if not missing:
+        return
+    profiles = list_profiles(session)
+    if not profiles:
+        return
+    default = next((p for p in profiles if p.is_default), profiles[0])
+    base_row = session.get(LlmTaskConfig, "analisis_profundo")
+    base_ids = _chain_ids(base_row) if base_row is not None else []
+    valid_ids = {int(p.id) for p in profiles}
+    base_ids = [pid for pid in base_ids if pid in valid_ids] or [int(default.id)]
+    flagged = [int(p.id) for p in profiles if getattr(p, "web_search", False)]
+    now = utcnow()
+    for task in missing:
+        ids = list(base_ids)
+        if task == "osint_campania" and flagged:
+            ids = flagged + [pid for pid in ids if pid not in flagged]
+        temp = 0.2
+        if task == "chat_campania":
+            temp = 0.3
+        session.add(LlmTaskConfig(task=task, chain_json=json.dumps(ids), temperature=temp, think=False, updated_at=now))
+    session.commit()
+
+
 def ensure_ai_ready(session: Any) -> None:
     seed_from_yaml_if_empty(session)
+    ensure_agent_tasks(session)
 
 
 def save_profile(
@@ -234,6 +275,7 @@ def save_profile(
     context_tokens: int = 0,
     timeout: int = 120,
     is_default: bool = False,
+    web_search: bool = False,
 ) -> Any:
     """Crea o actualiza un perfil IA. `api_key=None` conserva la clave existente."""
     from app.models import LlmProfile
@@ -278,6 +320,7 @@ def save_profile(
     profile.max_tokens = max_tokens
     profile.context_tokens = context_tokens
     profile.timeout = timeout
+    profile.web_search = bool(web_search)
     profile.updated_at = now
     if api_key is not None and api_key != "":
         profile.api_key_encrypted = encrypt_secret(api_key.strip())
@@ -431,9 +474,14 @@ def profile_window_tokens(profile: Any, cfg: dict[str, Any] | None = None) -> in
     if key in _WINDOW_CACHE:
         return _WINDOW_CACHE[key]
     cfg = cfg or build_provider_cfg(profile, think=False)
+    ctx = 0
     try:
         ctx = detect_provider_context(cfg, timeout=2.0)
     except Exception:  # noqa: BLE001
+        ctx = 0
+    if not ctx and is_public_provider(profile.provider, profile.api_url):
+        # Las ventanas "conocidas" (p. ej. nvidia=128K) solo valen para la nube;
+        # en un servidor local pequeño sobrestimarían el contexto.
         ctx = known_context_window(profile.model)
     _WINDOW_CACHE[key] = int(ctx or 0)
     return int(ctx or 0)
@@ -536,14 +584,29 @@ def _call_chain_once(
     profiles: list[Any], task: str, system: str, user: str, *, temperature: float, think: bool,
     mode: str, validators: dict[str, type] | None, session: Any,
     max_tokens_cap: int | None = None, on_profile_error: Any = None,
+    server_tools: list[str] | None = None, require_tools: bool = False,
 ) -> dict[str, Any]:
     """Prueba la cadena de perfiles para una llamada concreta (con window_fit por perfil)."""
     errors: list[str] = []
+    tools_used = False
     for profile in profiles:
         cap = int(profile.max_tokens or 2048)
         if max_tokens_cap is not None:
             cap = min(cap, int(max_tokens_cap))
         cfg = build_provider_cfg(profile, think=think, max_tokens=cap)
+        # Herramientas de servidor (Unsloth web_search): solo en perfiles locales marcados.
+        if (
+            server_tools
+            and bool(getattr(profile, "web_search", False))
+            and not is_public_provider(profile.provider, profile.api_url)
+            and profile.provider in ("custom", "ollama")
+        ):
+            cfg["server_tools"] = list(server_tools)
+        elif require_tools:
+            msg = f"{profile.name} ({profile.provider}): sin búsqueda web habilitada (marca «Búsqueda web» en el perfil)"
+            errors.append(msg)
+            logger.warning("IA tarea=%s eslabón omitido: %s", task, msg)
+            continue
         window = profile_window_tokens(profile, cfg)
         fit = window_fit(system, user, cap, window)
         cfg["max_tokens"] = fit["max_tokens"]
@@ -557,11 +620,12 @@ def _call_chain_once(
                 ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
                 max_tokens=fit["max_tokens"], ok=True, error=None,
             )
+            tools_used = bool(cfg.get("server_tools"))
             return {
                 "provider": profile.name, "profile_id": profile.id, "provider_kind": profile.provider,
                 "model": profile.model, "clipped": fit["clipped"], "notice": fit["notice"],
                 "prompt_tokens_est": fit["prompt_tokens"], "max_tokens": fit["max_tokens"],
-                "window": window, **result,
+                "window": window, "tools_used": tools_used, **result,
             }
         except Exception as exc:  # noqa: BLE001
             msg = f"{profile.name}:{profile.model} -> {type(exc).__name__}: {exc}"
@@ -578,6 +642,11 @@ def _call_chain_once(
                 except Exception:  # noqa: BLE001
                     pass
             continue
+    if require_tools and not tools_used and server_tools and errors:
+        raise _ai_error(
+            f"Ningún perfil de la cadena '{task}' puede usar {', '.join(server_tools)}. "
+            f"Activa «Búsqueda web» en un perfil local Unsloth (Admin → IA / APIs). Detalle: {errors[-1]}"
+        )
     raise _ai_error(
         f"Toda la cadena '{task}' falló. Último error: {errors[-1] if errors else 'sin eslabones'}"
         + (f" (intentos: {len(errors)})" if len(errors) > 1 else "")
@@ -589,7 +658,11 @@ def _needs_pipeline(profiles: list[Any], system: str, user: str, *, think: bool,
         cfg = build_provider_cfg(profile, think=think, max_tokens=min(cap, int(profile.max_tokens or 2048)))
         window = profile_window_tokens(profile, cfg)
         if window <= 0:
-            return False
+            # Ventana desconocida (modelo local sin /props): usar el valor conservador
+            # del chunker para decidir si hace falta map-reduce.
+            from ai.chunker import effective_window
+
+            window = effective_window(0)
         prompt = estimate_tokens(system) + estimate_tokens(user)
         budget = max(64, window - 64) - max(256, int(window * 0.40))
         return prompt > budget
@@ -688,6 +761,8 @@ def execute_task(
     should_stop: Any = None,
     max_tokens_cap: int | None = None,
     config: dict[str, Any] | None = None,
+    server_tools: list[str] | None = None,
+    require_tools: bool = False,
 ) -> dict[str, Any]:
     """Ejecuta una tarea IA usando la configuración de la BD.
 
@@ -728,6 +803,7 @@ def execute_task(
             result = _call_chain_once(
                 profiles, task, system, user, temperature=temperature, think=think_flag,
                 mode=mode, validators=validators, session=session, max_tokens_cap=max_tokens_cap,
+                server_tools=server_tools, require_tools=require_tools,
             )
             result.setdefault("pipeline", {"used": False})
             return result

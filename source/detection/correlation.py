@@ -593,3 +593,262 @@ def build_campaign_context(
                 session.close()
             except Exception:
                 pass
+
+
+def _iso_any(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    try:
+        if isinstance(value, datetime):
+            return iso_z(ensure_utc(value))
+        return str(value)
+    except Exception:  # noqa: BLE001
+        return str(value)
+
+
+def build_campaign_evidence(
+    campaign_id: str,
+    *,
+    session: Session | None = None,
+    ch: Any = None,
+    max_events: int = 600,
+    max_ips: int = 200,
+) -> dict[str, Any]:
+    """Evidencia completa de una campaña para los agentes IA (v0.0.0.9).
+
+    Parte del contexto agregado (`build_campaign_context`) y añade detalle de
+    IPs/ASNs/paths/UAs con conteos, timeline por minuto, una muestra de eventos
+    crudos de los logs e historial de indicadores en el mismo tenant. Las
+    consultas complementarias degradan con `warnings` si fallan; las consultas
+    base (conteo de eventos, etc.) sí propagan el error.
+    """
+    own_session = session is None
+    session = session or get_sqlite_session()
+    own_ch = ch is None
+    try:
+        campaign = session.get(Campaign, campaign_id)
+        if campaign is None:
+            raise ValueError(f"Campaña no encontrada: {campaign_id}")
+        zone = session.get(Zone, campaign.zone_id)
+        tenant = session.get(Tenant, zone.tenant_id) if zone is not None and zone.tenant_id else None
+        if ch is None:
+            ch = get_clickhouse_client()
+
+        baseline = build_campaign_context(campaign_id, session=session, ch=ch)
+        started = ensure_utc(campaign.started_at)
+        ended = ensure_utc(campaign.ended_at or campaign.started_at)
+        selector: Any = None
+        if campaign.selector:
+            try:
+                parsed = json.loads(campaign.selector)
+                if isinstance(parsed, dict):
+                    selector = parsed
+            except (TypeError, ValueError):
+                selector = None
+        where, params = _event_where(campaign.zone_id, started, ended, selector)
+        warnings: list[str] = []
+
+        def q(sql: str, qparams: dict[str, Any] | None = None, label: str = "") -> list[Any]:
+            try:
+                rows = ch.query(sql, parameters=qparams if qparams is not None else params).result_rows or []
+                return list(rows)
+            except Exception as exc:  # noqa: BLE001 - dato complementario
+                warnings.append(f"{label or 'consulta'}: {type(exc).__name__}: {exc}")
+                return []
+
+        # --- IPs con ASN/país/volumen/primera y última vez
+        ips: list[dict[str, Any]] = []
+        ip_rows = q(
+            f"SELECT client_ip, any(asn) AS asn, any(asn_name) AS asn_name, any(country) AS country, "
+            f"count() AS n, min(datetime) AS first_seen, max(datetime) AS last_seen "
+            f"FROM siem.events WHERE {where} GROUP BY client_ip ORDER BY n DESC LIMIT {int(max_ips)}",
+            label="ips",
+        )
+        for r in ip_rows:
+            if not r or not r[0]:
+                continue
+            try:
+                asn_num = int(r[1] or 0) if len(r) > 1 else 0
+            except (TypeError, ValueError):
+                asn_num = 0
+            ips.append({
+                "ip": str(r[0]),
+                "asn": f"AS{asn_num}" if asn_num > 0 else "",
+                "asn_name": str(r[2] or "") if len(r) > 2 else "",
+                "country": str(r[3] or "") if len(r) > 3 else "",
+                "count": int(r[4] or 0) if len(r) > 4 and r[4] is not None else int(r[1] or 0) if len(r) == 2 else 0,
+                "first_seen": _iso_any(r[5]) if len(r) > 5 else "",
+                "last_seen": _iso_any(r[6]) if len(r) > 6 else "",
+            })
+        unique_exact = baseline.get("unique_ips", len(ips))
+        u_rows = q(f"SELECT uniqExact(client_ip) FROM siem.events WHERE {where}", label="unique_ips")
+        if u_rows and u_rows[0]:
+            try:
+                unique_exact = int(u_rows[0][0] or 0)
+            except (TypeError, ValueError):
+                pass
+
+        # --- ASNs con conteos
+        asns: list[dict[str, Any]] = []
+        for r in q(
+            f"SELECT asn, any(asn_name) AS name, uniqExact(client_ip) AS ips, count() AS n "
+            f"FROM siem.events WHERE {where} GROUP BY asn ORDER BY ips DESC, n DESC LIMIT 20",
+            label="asns",
+        ):
+            try:
+                asn_num = int(r[0] or 0)
+            except (TypeError, ValueError):
+                asn_num = 0
+            if asn_num > 0:
+                asns.append({
+                    "asn": f"AS{asn_num}", "name": str(r[1] or ""),
+                    "ips": int(r[2] or 0) if len(r) > 2 else 0,
+                    "events": int(r[3] or 0) if len(r) > 3 else 0,
+                })
+        if not asns:
+            asns = [{"asn": a.get("asn", ""), "name": a.get("name", ""), "ips": int(a.get("ips", 0)), "events": 0}
+                    for a in baseline.get("top_asns", [])]
+
+        # --- paths y user-agents con conteos
+        paths_detail: list[dict[str, Any]] = []
+        for r in q(
+            f"SELECT path, count() AS n FROM siem.events WHERE {where} AND path != '' "
+            f"GROUP BY path ORDER BY n DESC LIMIT 50", label="paths",
+        ):
+            if r and r[0]:
+                paths_detail.append({"path": str(r[0])[:500], "count": int(r[1] or 0) if len(r) > 1 else 0})
+        if not paths_detail:
+            paths_detail = [{"path": p, "count": 0} for p in baseline.get("paths", [])]
+
+        uas_detail: list[dict[str, Any]] = []
+        for r in q(
+            f"SELECT user_agent, count() AS n FROM siem.events WHERE {where} AND user_agent != '' "
+            f"GROUP BY user_agent ORDER BY n DESC LIMIT 50", label="user_agents",
+        ):
+            if r and r[0]:
+                uas_detail.append({"user_agent": str(r[0])[:500], "count": int(r[1] or 0) if len(r) > 1 else 0})
+        if not uas_detail:
+            uas_detail = [{"user_agent": u, "count": 0} for u in baseline.get("user_agents", [])]
+
+        # --- timeline por minuto
+        timeline: list[dict[str, Any]] = []
+        for r in q(
+            f"SELECT toStartOfMinute(datetime) AS bucket, count() AS n FROM siem.events "
+            f"WHERE {where} GROUP BY bucket ORDER BY bucket LIMIT 240", label="timeline",
+        ):
+            if r and r[0] is not None:
+                timeline.append({"minute": _iso_any(r[0]), "count": int(r[1] or 0) if len(r) > 1 else 0})
+
+        # --- muestra de eventos crudos (logs) para los agentes
+        max_events = max(1, min(int(max_events), 5000))
+        raw_events: list[dict[str, Any]] = []
+        raw_rows = q(
+            "SELECT datetime, client_ip, asn, asn_name, country, method, path, user_agent, "
+            "status, action, rule_id FROM siem.events WHERE " + where + " ORDER BY datetime ASC "
+            f"LIMIT {max_events}",
+            label="eventos_crudos",
+        )
+        for r in raw_rows:
+            if not r:
+                continue
+            raw_events.append({
+                "datetime": _iso_any(r[0]),
+                "ip": str(r[1] or "") if len(r) > 1 else "",
+                "asn": int(r[2] or 0) if len(r) > 2 and str(r[2] or "").isdigit() else 0,
+                "asn_name": str(r[3] or "") if len(r) > 3 else "",
+                "country": str(r[4] or "") if len(r) > 4 else "",
+                "method": str(r[5] or "") if len(r) > 5 else "",
+                "path": str(r[6] or "")[:500] if len(r) > 6 else "",
+                "user_agent": str(r[7] or "")[:500] if len(r) > 7 else "",
+                "status": int(r[8] or 0) if len(r) > 8 and str(r[8] or "").isdigit() else 0,
+                "action": str(r[9] or "") if len(r) > 9 else "",
+                "rule_id": str(r[10] or "") if len(r) > 10 else "",
+            })
+
+        # --- historial de las top IPs en las zonas del mismo tenant (90 días)
+        campaign_history: list[dict[str, Any]] = []
+        top_ips = [item["ip"] for item in ips[:15] if item.get("ip")]
+        if zone is not None and top_ips:
+            tenant_zone_rows = session.exec(
+                select(Zone.cf_zone_id, Zone.domain).where(Zone.tenant_id == zone.tenant_id)
+            ).all()
+            tenant_zones = [str(z) for z, _ in tenant_zone_rows]
+            domain_by_zone = {str(z): str(d) for z, d in tenant_zone_rows}
+            hist_from = started - timedelta(days=90)
+            hist_to = ended + timedelta(seconds=1)
+            hist_rows = q(
+                "SELECT zone_id, client_ip, count() AS n, min(datetime) AS first_seen, max(datetime) AS last_seen "
+                "FROM siem.events WHERE datetime >= {hist_from:DateTime64(3,'UTC')} "
+                "AND datetime < {hist_to:DateTime64(3,'UTC')} AND zone_id IN {zones:Array(String)} "
+                "AND client_ip IN {ips:Array(String)} GROUP BY zone_id, client_ip ORDER BY n DESC LIMIT 200",
+                {"hist_from": ch_param(hist_from), "hist_to": ch_param(hist_to), "zones": tenant_zones, "ips": top_ips},
+                label="historial",
+            )
+            for r in hist_rows:
+                if len(r) >= 2 and r[0] and r[1]:
+                    campaign_history.append({
+                        "zone_id": str(r[0]), "domain": domain_by_zone.get(str(r[0]), str(r[0])),
+                        "ip": str(r[1]), "count": int(r[2] or 0) if len(r) > 2 else 0,
+                        "first_seen": _iso_any(r[3]) if len(r) > 3 else "",
+                        "last_seen": _iso_any(r[4]) if len(r) > 4 else "",
+                    })
+
+        events_total = int(baseline.get("events") or campaign.event_count or 0)
+        events_sampled = len(raw_events)
+        limitations: list[str] = [
+            "Los logs de firewall de Cloudflare (firewallEventsAdaptive) no incluyen método HTTP, "
+            "status, cuerpo, cabeceras ni payload: si method/status están vacíos no se pueden inferir.",
+        ]
+        if events_sampled == 0 and events_total > 0:
+            limitations.append("No se pudo obtener la muestra de eventos crudos; el análisis se basa en agregados.")
+        elif events_total > events_sampled:
+            limitations.append(
+                f"Muestra de {events_sampled} eventos crudos de {events_total} totales "
+                f"(primeros por fecha); el resto solo está representado en los agregados."
+            )
+        coverage = {
+            "events_total": events_total,
+            "events_sampled": events_sampled,
+            "sample_strategy": "todos" if events_sampled >= events_total and events_sampled > 0
+            else (f"primeros {events_sampled} de {events_total} por fecha" if events_sampled else "solo agregados"),
+            "ips_listed": len(ips),
+            "unique_ips_exact": unique_exact,
+            "timeline_points": len(timeline),
+        }
+        out: dict[str, Any] = dict(baseline)
+        out.update({
+            "campaign_id": campaign.id,
+            "zone": baseline.get("zone", ""),
+            "tenant": baseline.get("tenant", ""),
+            "rules": [x for x in (campaign.rule_name, campaign.rule_id) if x],
+            "window": baseline.get("window", ""),
+            "events": events_total,
+            "unique_ips": unique_exact,
+            "ips": ips,
+            "asns": asns,
+            "paths_detail": paths_detail,
+            "user_agents_detail": uas_detail,
+            "timeline": timeline,
+            "raw_events": raw_events,
+            "campaign_history": campaign_history,
+            "events_total": events_total,
+            "events_sampled": events_sampled,
+            "sample_strategy": coverage["sample_strategy"],
+            "coverage": coverage,
+            "limitations": limitations,
+            "warnings": warnings,
+        })
+        return out
+    finally:
+        if ch is not None and own_ch:
+            close = getattr(ch, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+        if own_session and session is not None:
+            try:
+                session.close()
+            except Exception:
+                pass

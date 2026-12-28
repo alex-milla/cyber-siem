@@ -46,7 +46,7 @@ SEVERITY_CSS = {
     "critical": "sev-critica",
 }
 IOC_TYPES = ["ip", "domain", "user_agent", "path_pattern", "asn"]
-IOC_SOURCES = ["manual", "tweetfeed", "openphish", "artex"]
+IOC_SOURCES = ["manual", "tweetfeed", "openphish", "artex", "ai"]
 UPDATE_STATE_LABELS = {
     "idle": "Sin actividad",
     "running": "En curso",

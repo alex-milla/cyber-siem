@@ -23,7 +23,7 @@ logger = logging.getLogger("siem.ai.jobs")
 _QUEUE: "queue.Queue[int]" = queue.Queue()
 _WORKER: threading.Thread | None = None
 _WORKER_LOCK = threading.Lock()
-KINDS = ("analyze_campaign", "ask")
+KINDS = ("analyze_campaign", "run_agent", "campaign_chat", "ask")
 
 
 def _ensure_worker() -> None:
@@ -129,18 +129,24 @@ def _job_cancelled(job_id: int) -> bool:
 
 
 def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress: Any) -> dict[str, Any]:
+    def job_progress(phase: str | None = None, done: int | None = None,
+                     total: int | None = None, percent: int | None = None) -> None:
+        progress(phase, done, total, percent)
+
     if kind == "analyze_campaign":
         from ai import router as ai_router
 
         campaign_id = str(params.get("campaign_id") or "")
-        progress("contexto", 1, 3, 10)
+        progress("evidencia", 0, 1, 5)
         ch = _open_ch()
         try:
-            progress("analizando", 2, 3, 30)
-            analysis = ai_router.analyze_campaign(campaign_id, session=session, ch=ch)
+            analysis = ai_router.analyze_campaign(
+                campaign_id, session=session, ch=ch, use_osint=bool(params.get("use_osint", True)),
+                progress_cb=job_progress, should_stop=lambda: _job_cancelled(int(job.id)),
+            )
         finally:
             _close_ch(ch)
-        progress("guardando", 3, 3, 95)
+        progress("guardando", 1, 1, 98)
         return {
             "campaign_id": campaign_id,
             "analysis_id": analysis.id,
@@ -149,6 +155,40 @@ def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress
             "verdict": analysis.verdict,
             "confidence": analysis.confidence,
             "created_at": iso_z(analysis.created_at),
+        }
+    if kind == "run_agent":
+        from ai import agents
+
+        agent_id = str(params.get("agent_id") or "")
+        campaign_id = str(params.get("campaign_id") or "")
+        progress("agente", 0, 1, 5)
+        ch = _open_ch()
+        try:
+            result = agents.run_single_agent(
+                agent_id, campaign_id, session=session, ch=ch,
+                progress_cb=job_progress, should_stop=lambda: _job_cancelled(int(job.id)),
+            )
+        finally:
+            _close_ch(ch)
+        progress("guardando", 1, 1, 98)
+        return result
+    if kind == "campaign_chat":
+        from ai import agents
+
+        campaign_id = str(params.get("campaign_id") or "")
+        message_id = int(params.get("message_id") or 0)
+        use_search = bool(params.get("use_search", False))
+        ch = _open_ch()
+        try:
+            msg = agents.run_campaign_chat_reply(
+                campaign_id, message_id, session=session, ch=ch, use_search=use_search,
+                progress_cb=job_progress, should_stop=lambda: _job_cancelled(int(job.id)),
+            )
+        finally:
+            _close_ch(ch)
+        return {
+            "campaign_id": campaign_id, "message_id": msg.id, "role": msg.role,
+            "provider": msg.provider, "model": msg.model, "created_at": iso_z(msg.created_at),
         }
     if kind == "ask":
         from types import SimpleNamespace

@@ -46,7 +46,7 @@ def _add_campaign(env, cid="cmp-20261227-ai001", zone="zone-net", status="new") 
 def _fake_analyze_ok(env, calls: list | None = None):
     """Sustituye ai.router.analyze_campaign guardando el análisis en la BD de test."""
 
-    def fake(campaign_id, *, session=None, ch=None, config=None):
+    def fake(campaign_id, *, session=None, ch=None, config=None, **kwargs):
         if calls is not None:
             calls.append(campaign_id)
         validated = CampaignAnalysis.model_validate(PAYLOAD)

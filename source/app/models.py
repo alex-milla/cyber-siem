@@ -60,6 +60,39 @@ class AiAnalysis(SQLModel, table=True):
     created_at: datetime
 
 
+class AgentArtifact(SQLModel, table=True):
+    """Resultado intermedio de un agente de campaña (extracción, OSINT...)."""
+
+    __tablename__ = "agent_artifact"
+
+    id: int | None = Field(default=None, primary_key=True)
+    campaign_id: str = Field(foreign_key="campaign.id", index=True)
+    agent_id: str = Field(index=True)
+    provider: str = ""
+    model: str = ""
+    payload: str = "{}"  # JSON de la salida del agente (con cobertura/avisos)
+    created_at: datetime
+
+
+class CampaignChatMessage(SQLModel, table=True):
+    """Hilo de chat de ampliación de una campaña (append-only: solo inserción)."""
+
+    __tablename__ = "campaign_chat_message"
+
+    id: int | None = Field(default=None, primary_key=True)
+    campaign_id: str = Field(foreign_key="campaign.id", index=True)
+    analysis_id: int | None = None
+    role: str  # "user" | "assistant"
+    author_user_id: int | None = None
+    author_username: str = ""
+    content: str
+    provider: str = ""
+    model: str = ""
+    sources_json: str = "{}"  # {sources, contradicts_previous, correction_note, used_logs}
+    correction_of_id: int | None = None
+    created_at: datetime
+
+
 class AiQuery(SQLModel, table=True):
     """Consulta ad-hoc en lenguaje natural respondida por la IA (historial por usuario)."""
 
@@ -101,6 +134,7 @@ class LlmProfile(SQLModel, table=True):
     context_tokens: int = 0  # 0 = autodetectar (/props o ventana conocida)
     timeout: int = 120
     is_default: bool = False
+    web_search: bool = False  # herramientas de servidor Unsloth (web_search) para este perfil
     created_at: datetime
     updated_at: datetime
 

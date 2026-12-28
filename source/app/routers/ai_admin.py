@@ -134,6 +134,7 @@ def admin_ai_profile_save(
     context_tokens: str = Form("0"),
     timeout: str = Form("120"),
     is_default: str = Form(""),
+    web_search: str = Form(""),
     remove_key: str = Form(""),
     user: User = Depends(require_role("admin")),
     session: Session = Depends(get_db),
@@ -154,6 +155,7 @@ def admin_ai_profile_save(
             context_tokens=0 if raw_ctx is None else raw_ctx,
             timeout=120 if raw_timeout is None else raw_timeout,
             is_default=bool(is_default),
+            web_search=bool(web_search),
         )
         if remove_key and profile_id:
             profile.api_key_encrypted = ""
@@ -297,6 +299,11 @@ async def admin_ai_tasks_save(
                     pairs.append((order, int(profile.id)))
             pairs.sort(key=lambda item: (item[0], item[1]))
             chain = [pid for _, pid in pairs]
+            # Compatibilidad: si el formulario no trae nada de esta tarea (POST parcial),
+            # se conserva su cadena actual en vez de fallar.
+            has_task_fields = any(k.startswith(f"order_{task}_") or k == f"temp_{task}" for k in form.keys())
+            if not has_task_fields and not chain:
+                continue
             if not chain:
                 raise registry.ConfigError(f"La tarea «{task}» necesita al menos un perfil en la cadena.")
             temp_raw = form.get(f"temp_{task}", "0.2")

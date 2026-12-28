@@ -551,6 +551,20 @@ td.path, td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; wh
 .setting-field textarea { width: 100%; }
 .setting-help { padding-top: 1.25rem; }
 
+/* agentes de campaña y chat */
+.agent-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: .55rem; margin-bottom: .5rem; }
+.agent-card { display: flex; flex-direction: column; gap: .3rem; align-items: flex-start; padding: .5rem .55rem; border: 1px solid var(--border-soft); border-radius: 2px; background: var(--panel-2); }
+.agent-card .btn { width: 100%; justify-content: center; }
+.report-summary { background: var(--panel-2); border-left: 3px solid var(--accent); padding: .5rem .65rem; margin: 0 0 .7rem; }
+.chat-thread { display: flex; flex-direction: column; gap: .55rem; margin-bottom: .8rem; }
+.chat-msg { border: 1px solid var(--border-soft); border-radius: 2px; padding: .55rem .7rem; background: var(--panel-2); }
+.chat-msg.chat-user { border-left: 3px solid var(--info-fg); background: var(--panel); }
+.chat-msg.chat-assistant { border-left: 3px solid var(--accent); background: var(--panel-2); }
+.chat-meta { display: flex; justify-content: space-between; gap: .6rem; flex-wrap: wrap; margin-bottom: .35rem; }
+.chat-user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-sources { margin-top: .4rem; }
+.chat-form { margin-top: .6rem; padding-top: .6rem; border-top: 1px solid var(--border-soft); }
+
 /* admin IA / APIs */
 .order-row { display: flex; align-items: center; gap: .4rem; margin-bottom: .22rem; }
 .order-input { width: 68px; }

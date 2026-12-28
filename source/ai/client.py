@@ -79,6 +79,7 @@ class AiProvider:
         self.think = bool(cfg.get("think", True))
         self.max_tokens = int(cfg.get("max_tokens") or DEFAULT_MAX_TOKENS)
         self.model = str(cfg.get("model") or "")
+        self.server_tools = [str(x).strip() for x in (cfg.get("server_tools") or []) if str(x).strip()]
         self.allow_length_empty = bool(cfg.get("allow_length_empty", False))
         if cfg.get("retry_delay") is not None:
             self.retry_delay = float(cfg["retry_delay"])
@@ -175,6 +176,11 @@ class AiProvider:
             body["response_format"] = {"type": "json_object"}
         if not think and local:
             body["chat_template_kwargs"] = {"enable_thinking": False}
+        if self.server_tools and local:
+            # Herramientas de servidor de Unsloth Desktop (p. ej. web_search).
+            body["enable_tools"] = True
+            body["enabled_tools"] = list(self.server_tools)
+            body["permission_mode"] = "off"
         return body
 
     @staticmethod
@@ -185,6 +191,8 @@ class AiProvider:
         adapted.pop("response_format", None)
         adapted.pop("temperature", None)
         adapted.pop("chat_template_kwargs", None)
+        # Las herramientas de servidor se conservan en el reintento adaptable: si el
+        # servidor no las soporta, el eslabón falla y cae al siguiente de la cadena.
         if "max_tokens" in adapted:
             adapted["max_completion_tokens"] = adapted.pop("max_tokens")
         messages = [dict(m) for m in adapted.get("messages") or []]

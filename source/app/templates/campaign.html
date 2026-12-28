@@ -1,5 +1,39 @@
 {% extends "base.html" %}
 {% block title %}Campaña {{ campaign.id }}{% endblock %}
+{% macro indicator_table(items, empty_text='—') -%}
+  {% if items %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Tipo</th><th>Valor</th><th>Rol</th><th>Conteo</th><th>Conf.</th><th>Fuente</th><th>Acciones</th></tr></thead>
+      <tbody>
+        {% for ind in items %}
+        <tr>
+          <td><span class="badge tech-badge">{{ ind.get('type', 'other') }}</span></td>
+          <td class="mono path" title="{{ ind.get('value', '') }}">{{ ind.get('value', '') }}</td>
+          <td class="small">{{ ind.get('role') or '—' }}{% if ind.get('tags') %}<div class="muted small">{{ ind.get('tags')|join(', ') }}</div>{% endif %}</td>
+          <td class="mono small">{{ ind.get('count', 0) }}</td>
+          <td class="mono small">{% if ind.get('confidence') is not none %}{{ '%.0f'|format((ind.get('confidence') or 0) * 100) }}%{% else %}—{% endif %}</td>
+          <td class="small muted">{{ ind.get('source', 'logs') }}</td>
+          <td class="nowrap">
+            {% set mapped_type = ioc_type_map.get(ind.get('type', '')) %}
+            {% if can_edit and mapped_type and ind.get('value') %}
+            <form method="post" action="/campaigns/{{ campaign.id }}/iocs" class="inline-form">
+              {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+              <input type="hidden" name="type" value="{{ mapped_type }}">
+              <input type="hidden" name="value" value="{{ ind.get('value', '') }}">
+              <button class="btn btn-sm" type="submit" title="Guardar este indicador en IoCs (fuente ai)">Guardar IoC</button>
+            </form>
+            {% else %}<span class="muted small">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted small">{{ empty_text }}</p>
+  {% endif %}
+{%- endmacro %}
 {% block content %}
 <div class="page-head">
   <div>
@@ -11,6 +45,16 @@
   </div>
   <a class="btn" href="/campaigns{{ scope.qs() }}">← Volver a campañas</a>
 </div>
+
+{% if job %}
+<section class="card" id="job-panel">
+  <div id="ai-job" class="ai-job" data-url="/api/ai/jobs/{{ job.id }}" data-reload-url="{{ reload_url }}">
+    <p><strong>Trabajo IA #{{ job.id }}</strong> · <span id="ai-job-status">En cola…</span></p>
+    <div class="job-bar"><span id="ai-job-bar" class="job-fill" style="width: {{ job.progress }}%"></span></div>
+    <p id="ai-job-error" class="alert alert-error" hidden></p>
+  </div>
+</section>
+{% endif %}
 
 <div class="grid-2">
   <section class="card">
@@ -53,59 +97,233 @@
     {% endif %}
   </section>
 
-  <section class="card">
-    <h2>Análisis IA</h2>
-    {% if job %}
-    <div id="ai-job" class="ai-job" data-url="/api/ai/jobs/{{ job.id }}" data-reload-url="{{ reload_url }}">
-      <p><strong>Trabajo IA #{{ job.id }}</strong> · <span id="ai-job-status">En cola…</span></p>
-      <div class="job-bar"><span id="ai-job-bar" class="job-fill" style="width: {{ job.progress }}%"></span></div>
-      <p id="ai-job-error" class="alert alert-error" hidden></p>
+  <section class="card" id="agentes">
+    <h2>Agentes IA (a petición)</h2>
+    <p class="muted small">Cada agente hace una tarea concreta con los logs de esta campaña. Si el contexto no cabe en la ventana del modelo, se trocea y se fusiona; nunca se envía de más.</p>
+    {% if can_edit %}
+    <div class="agent-grid">
+      {% for ag in agents %}
+      <form method="post" action="/campaigns/{{ campaign.id }}/agents/{{ ag.id }}" class="agent-card">
+        {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+        <button class="btn btn-sm" type="submit" title="{{ ag.description }}">{{ ag.label }}</button>
+        <div class="small muted">{{ ag.description }}{% if ag.uses_search %} <span class="badge status-new">web_search</span>{% endif %}</div>
+      </form>
+      {% endfor %}
     </div>
-    {% endif %}
-    {% if analysis and payload %}
-    <p class="muted small">Proveedor <strong>{{ analysis.provider }}</strong> · modelo <code>{{ analysis.model }}</code> · {{ analysis.created_at|dt }}</p>
-    <dl class="kv">
-      <dt>Veredicto</dt><dd><span class="badge verdict-badge">{{ payload.get('verdict', analysis.verdict) }}</span> <span class="muted">(confianza {{ '%.0f'|format((payload.get('confidence', analysis.confidence) or 0) * 100) }}%)</span></dd>
-      <dt>Tipo</dt><dd>{{ payload.get('campaign_type', '—') }}</dd>
-      <dt>Severidad</dt><dd>{% set sev = payload.get('severity') %}{% if sev %}<span class="badge {{ SEVERITY_CSS.get(sev, '') }}">{{ SEVERITY_LABELS.get(sev, sev) }}</span>{% else %}—{% endif %}</dd>
-      <dt>Riesgo de FP</dt><dd>{{ payload.get('false_positive_risk', '—') }}</dd>
-      <dt>MITRE ATT&CK</dt>
-      <dd>
-        {% for tech in payload.get('mitre_attack', []) %}<span class="badge tech-badge">{{ tech }}</span> {% else %}—{% endfor %}
-      </dd>
-      {% set fw = payload.get('framework_similarity') or {} %}
-      <dt>Frameworks similares</dt>
-      <dd>
-        {% for m in fw.get('matches', []) %}<span class="badge fw-badge">{{ m }}</span> {% else %}<span class="muted">ninguno</span>{% endfor %}
-        {% if fw.get('evidence') %}<div class="small muted">Evidencia: {{ fw.get('evidence') }}</div>{% endif %}
-      </dd>
-    </dl>
-    <h3>Narrativa</h3>
-    <div class="narrative">{{ payload.get('narrative', '')|md }}</div>
-    <h3>Acciones recomendadas</h3>
-    {% if payload.get('recommended_actions') %}
-    <ul class="actions-list">
-      {% for action in payload.get('recommended_actions', []) %}<li>{{ action }}</li>{% endfor %}
-    </ul>
-    {% else %}<p class="muted">—</p>{% endif %}
-    {% elif analysis %}
-    <p class="muted">El análisis guardado no contiene un payload JSON válido.</p>
     {% else %}
-    <p class="muted">Sin análisis IA todavía.</p>
+    <p><span class="btn btn-disabled" title="Solo administradores o analistas pueden ejecutar agentes">Ejecutar agentes</span></p>
     {% endif %}
     {% if can_edit %}
     <form method="post" action="/campaigns/{{ campaign.id }}/analyze" class="ai-form">
       {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
       <button class="btn btn-primary btn-sm" type="submit">{{ 'Re-analizar con IA' if analysis else 'Analizar con IA' }}</button>
-      <span class="muted small">Envía el contexto agregado de la campaña al proveedor IA configurado; puede tardar unos minutos.</span>
+      <span class="muted small">Pipeline completo: extraer indicadores → buscar en internet (si hay perfil con web_search) → generar informe. Puede tardar varios minutos con modelo local.</span>
     </form>
     {% else %}
-    <p><span class="btn btn-disabled" title="Solo administradores o analistas pueden lanzar el análisis con IA">Analizar con IA</span></p>
+    <p><span class="btn btn-disabled" title="Solo administradores o analistas pueden lanzar el análisis con IA">Analizar con IA</span>
+      <span class="muted small">Solo administradores o analistas pueden lanzar el análisis con IA.</span></p>
+    {% endif %}
+    {% if extractor %}
+    <p class="muted small">Última extracción: {{ extractor.created_at|dt_short }} · {{ extractor.provider }}/{{ extractor.model }} · {{ (extractor.payload.get('indicators') or [])|length }} indicadores{% if extractor.payload.get('coverage', {}).get('chunks_total') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total') }} trozos{% endif %}</p>
+    {% endif %}
+    {% if osint %}
+    <p class="muted small">Último OSINT: {{ osint.created_at|dt_short }} · estado <strong>{{ osint.payload.get('status', '—') }}</strong>{% if osint.payload.get('reason') %} · {{ osint.payload.get('reason') }}{% endif %}</p>
     {% endif %}
   </section>
 </div>
 
-<section class="card" aria-label="Contexto de la campaña">
+<section class="card" id="analisis">
+  <h2>Análisis IA</h2>
+  {% if analysis and payload %}
+  <p class="muted small">Proveedor <strong>{{ analysis.provider }}</strong> · modelo <code>{{ analysis.model }}</code> · {{ analysis.created_at|dt }}</p>
+  {% if payload.get('summary') %}<p class="report-summary"><strong>{{ payload.get('summary') }}</strong></p>{% endif %}
+  <dl class="kv">
+    <dt>Veredicto</dt><dd><span class="badge verdict-badge">{{ payload.get('verdict', analysis.verdict) }}</span> <span class="muted">(confianza {{ '%.0f'|format((payload.get('confidence', analysis.confidence) or 0) * 100) }}%)</span></dd>
+    <dt>Tipo</dt><dd>{{ payload.get('campaign_type', '—') }}</dd>
+    <dt>Severidad</dt><dd>{% set sev = payload.get('severity') %}{% if sev %}<span class="badge {{ SEVERITY_CSS.get(sev, '') }}">{{ SEVERITY_LABELS.get(sev, sev) }}</span>{% else %}—{% endif %}</dd>
+    <dt>Riesgo de FP</dt><dd>{{ payload.get('false_positive_risk', '—') }}</dd>
+    <dt>MITRE ATT&amp;CK</dt>
+    <dd>
+      {% for tech in payload.get('mitre_attack', []) %}<span class="badge tech-badge">{{ tech }}</span> {% else %}—{% endfor %}
+    </dd>
+    {% set fw = payload.get('framework_similarity') or {} %}
+    <dt>Frameworks similares</dt>
+    <dd>
+      {% for m in fw.get('matches', []) %}<span class="badge fw-badge">{{ m }}</span> {% else %}<span class="muted">ninguno</span>{% endfor %}
+      {% if fw.get('evidence') %}<div class="small muted">Evidencia: {{ fw.get('evidence') }}</div>{% endif %}
+    </dd>
+    {% if payload.get('osint_status') %}<dt>OSINT</dt><dd><span class="badge">{{ payload.get('osint_status') }}</span></dd>{% endif %}
+    {% if payload.get('coverage') and payload.get('coverage').get('events_total') %}<dt>Cobertura</dt><dd class="small muted">{{ payload.get('coverage').get('events_sampled', 0) }} eventos analizados de {{ payload.get('coverage').get('events_total', 0) }} · {{ payload.get('coverage').get('sample_strategy', '') }}</dd>{% endif %}
+  </dl>
+  <h3>Narrativa</h3>
+  <div class="narrative">{{ payload.get('narrative', '')|md }}</div>
+  <h3>Acciones recomendadas</h3>
+  {% if payload.get('recommended_actions') %}
+  <ul class="actions-list">
+    {% for action in payload.get('recommended_actions', []) %}<li>{{ action }}</li>{% endfor %}
+  </ul>
+  {% else %}<p class="muted">—</p>{% endif %}
+
+  {% if payload.get('observed_evidence') %}
+  <h3>Evidencia observada</h3>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Afirmación</th><th>Evidencia</th><th>Conf.</th><th>Fuente</th></tr></thead>
+      <tbody>
+        {% for ev in payload.get('observed_evidence', []) %}
+        <tr>
+          <td>{{ ev.get('claim', '') }}</td>
+          <td class="small muted">{{ ev.get('evidence', '') }}</td>
+          <td class="mono small">{{ '%.0f'|format((ev.get('confidence') or 0) * 100) }}%</td>
+          <td class="small muted">{{ ev.get('source', 'logs') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+
+  {% if payload.get('ioc_candidates') %}
+  <h3>IoCs candidatos (guardado manual)</h3>
+  {{ indicator_table(ioc_candidate_rows, 'Sin candidatos.') }}
+  {% endif %}
+
+  {% if payload.get('indicators') %}
+  <h3>Indicadores del informe</h3>
+  {{ indicator_table(payload.get('indicators', []), 'Sin indicadores.') }}
+  {% endif %}
+
+  {% if payload.get('mitre_details') %}
+  <h3>MITRE ATT&amp;CK con evidencia</h3>
+  <ul class="plain-list small">
+    {% for m in payload.get('mitre_details', []) %}
+    <li><span class="badge tech-badge">{{ m.get('id', '') }}</span> <strong>{{ m.get('tactic', '') }}</strong> — {{ m.get('evidence', '') }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if payload.get('hunting_ideas') %}
+  <h3>Ideas de hunting</h3>
+  <ul class="actions-list">
+    {% for idea in payload.get('hunting_ideas', []) %}<li>{{ idea }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+
+  {% if payload.get('known_campaigns') or payload.get('osint_findings') %}
+  <h3>OSINT y campañas conocidas</h3>
+  {% if payload.get('known_campaigns') %}
+  <ul class="plain-list small">
+    {% for kc in payload.get('known_campaigns', []) %}
+    <li><strong>{{ kc.get('name', '') }}</strong> <span class="muted">(conf. {{ '%.0f'|format((kc.get('confidence') or 0) * 100) }}%)</span> — {{ kc.get('evidence', '') }}{% if kc.get('source_url') %} <a href="{{ kc.get('source_url') }}" target="_blank" rel="noopener noreferrer">fuente</a>{% endif %}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if payload.get('osint_findings') %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Indicador</th><th>Hallazgo</th><th>Campaña conocida</th><th>Verificado</th><th>Fuente</th></tr></thead>
+      <tbody>
+        {% for f in payload.get('osint_findings', []) %}
+        <tr>
+          <td class="mono small">{{ f.get('indicator', '') }}</td>
+          <td class="small">{{ f.get('summary', '') }}</td>
+          <td class="small">{{ f.get('known_campaign') or '—' }}</td>
+          <td>{% if f.get('verified') %}<span class="badge sev-baja">sí</span>{% else %}<span class="badge">no verificado</span>{% endif %}</td>
+          <td class="small">{% if f.get('source_url') %}<a href="{{ f.get('source_url') }}" target="_blank" rel="noopener noreferrer">{{ f.get('source_title') or f.get('source_url') }}</a>{% else %}<span class="muted">sin URL</span>{% endif %}{% if f.get('date') %} <span class="muted">· {{ f.get('date') }}</span>{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+  {% endif %}
+
+  {% if payload.get('limitations') %}
+  <h3>Limitaciones</h3>
+  <ul class="plain-list small muted">
+    {% for lim in payload.get('limitations', []) %}<li>{{ lim }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% elif analysis %}
+  <p class="muted">El análisis guardado no contiene un payload JSON válido.</p>
+  {% else %}
+  <p class="muted">Sin análisis IA todavía. Usa «Analizar con IA» o ejecuta los agentes uno a uno.</p>
+  {% endif %}
+  {% if can_edit and not analysis %}
+  <form method="post" action="/campaigns/{{ campaign.id }}/analyze" class="ai-form">
+    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <button class="btn btn-primary btn-sm" type="submit">Analizar con IA</button>
+    <span class="muted small">Envía la evidencia de la campaña a los agentes configurados; puede tardar unos minutos.</span>
+  </form>
+  {% endif %}
+</section>
+
+<section class="card" id="indicadores">
+  <h2>Indicadores extraídos de los logs</h2>
+  {% if extractor and extractor.payload.get('status') == 'ok' %}
+  <p class="muted small">Extracción {{ extractor.created_at|dt_short }} · {{ extractor.provider }}/{{ extractor.model }}
+    {% if extractor.payload.get('coverage') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total', 0) }} trozos{% endif %}
+    {% if extractor.payload.get('coverage', {}).get('events_sampled') is not none %} · {{ extractor.payload.get('coverage', {}).get('events_sampled', 0) }} eventos muestreados{% endif %}
+  </p>
+  {{ indicator_table(extractor.payload.get('indicators', []), 'El extractor no devolvió indicadores.') }}
+  {% if extractor.payload.get('behaviors') %}
+  <h3>Comportamiento observado</h3>
+  <ul class="actions-list small">
+    {% for b in extractor.payload.get('behaviors', []) %}<li>{{ b }}</li>{% endfor %}
+  </ul>
+  {% endif %}
+  {% if extractor.payload.get('warnings') %}
+  <p class="small muted">Avisos: {{ extractor.payload.get('warnings')|join(' · ') }}</p>
+  {% endif %}
+  {% else %}
+  <p class="muted">Sin extracción de indicadores todavía. Ejecuta el agente «Extraer indicadores» o «Analizar con IA».</p>
+  {% endif %}
+</section>
+
+<section class="card" id="osint">
+  <h2>OSINT / campañas conocidas</h2>
+  {% if osint %}
+    {% set ost = osint.payload.get('status', '—') %}
+    <p class="small">Estado: <span class="badge {% if ost == 'ok' %}status-new{% elif ost in ('error', 'unavailable') %}sev-critica{% endif %}">{{ ost }}</span>
+      {% if osint.payload.get('provider') %} · {{ osint.payload.get('provider') }}/{{ osint.payload.get('model') }}{% endif %}
+      {% if osint.payload.get('reason') %} · {{ osint.payload.get('reason') }}{% endif %}
+      · {{ osint.created_at|dt_short }}
+    </p>
+    {% if osint.payload.get('summary') %}<p>{{ osint.payload.get('summary') }}</p>{% endif %}
+    {% if osint.payload.get('known_campaigns') %}
+    <h3>Campañas conocidas</h3>
+    <ul class="plain-list small">
+      {% for kc in osint.payload.get('known_campaigns', []) %}
+      <li><strong>{{ kc.get('name', '') }}</strong> <span class="muted">(conf. {{ '%.0f'|format((kc.get('confidence') or 0) * 100) }}%)</span> — {{ kc.get('evidence', '') }}{% if kc.get('source_url') %} <a href="{{ kc.get('source_url') }}" target="_blank" rel="noopener noreferrer">fuente</a>{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if osint.payload.get('findings') %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>Indicador</th><th>Resumen</th><th>Campaña</th><th>Verificado</th><th>Fuente</th></tr></thead>
+        <tbody>
+          {% for f in osint.payload.get('findings', []) %}
+          <tr>
+            <td class="mono small">{{ f.get('indicator', '') }}</td>
+            <td class="small">{{ f.get('summary', '') }}</td>
+            <td class="small">{{ f.get('known_campaign') or '—' }}</td>
+            <td>{% if f.get('verified') %}<span class="badge sev-baja">sí</span>{% else %}<span class="badge">no verificado</span>{% endif %}</td>
+            <td class="small">{% if f.get('source_url') %}<a href="{{ f.get('source_url') }}" target="_blank" rel="noopener noreferrer">{{ f.get('source_title') or f.get('source_url') }}</a>{% else %}<span class="muted">sin URL</span>{% endif %}{% if f.get('date') %} <span class="muted">· {{ f.get('date') }}</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% if osint.payload.get('queries') %}<p class="small muted">Consultas: {{ osint.payload.get('queries')|join(' · ') }}</p>{% endif %}
+    {% if osint.payload.get('limitations') %}<p class="small muted">Limitaciones: {{ osint.payload.get('limitations')|join(' · ') }}</p>{% endif %}
+  {% else %}
+  <p class="muted">Sin búsqueda OSINT todavía. Ejecuta el agente «Buscar en campañas conocidas» (requiere un perfil local Unsloth con «Búsqueda web» activa).</p>
+  {% endif %}
+</section>
+
+<section class="card" id="contexto" aria-label="Contexto de la campaña">
   <h2>Contexto de la campaña</h2>
   {% if context %}
   <div class="ctx-grid">
@@ -150,6 +368,55 @@
   <p class="muted">{{ context_error }}</p>
   {% else %}
   <p class="muted">Sin contexto disponible.</p>
+  {% endif %}
+</section>
+
+<section class="card" id="chat">
+  <h2>Chat de ampliación del análisis</h2>
+  <p class="muted small">Hilo append-only: las respuestas nuevas se añaden al final y nunca modifican el informe ni los mensajes anteriores. Si una respuesta contradice o matiza algo previo, se marca como «Corrección/Matiz».</p>
+  {% if chat_messages %}
+  <div class="chat-thread">
+    {% for m in chat_messages %}
+    <article class="chat-msg chat-{{ m.role }}" id="msg-{{ m.id }}">
+      <header class="chat-meta">
+        <strong>{% if m.role == 'user' %}{{ m.author or 'Analista' }}{% else %}Agente IA{% endif %}</strong>
+        <span class="muted small">{{ m.created_at|dt }}{% if m.role == 'assistant' and m.provider %} · {{ m.provider }}/{{ m.model }}{% endif %}</span>
+      </header>
+      {% if m.role == 'assistant' %}
+        {% if m.meta.get('contradicts_previous') %}
+        <div class="alert alert-error small"><strong>Corrección / matiz{% if m.correction_of %} respecto al mensaje #{{ m.correction_of }}{% endif %}:</strong> {{ m.meta.get('correction_note') or 'Esta respuesta matiza información anterior.' }}</div>
+        {% endif %}
+        <div class="narrative">{{ m.content|md }}</div>
+        {% if m.meta.get('sources') %}
+        <details class="chat-sources"><summary class="small muted">Fuentes ({{ m.meta.get('sources')|length }})</summary>
+          <ul class="plain-list small">{% for s in m.meta.get('sources', []) %}<li>{{ s }}</li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+        <div class="small muted">Logs recuperados: {{ m.meta.get('used_logs', 0) }}{% if m.meta.get('web_search') %} · con búsqueda web{% endif %}</div>
+      {% else %}
+        <div class="chat-user-text">{{ m.content }}</div>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">Todavía no hay preguntas sobre esta campaña.</p>
+  {% endif %}
+
+  {% if can_edit %}
+  <form method="post" action="/campaigns/{{ campaign.id }}/chat" class="ask-form chat-form">
+    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <label>Pregunta al análisis
+      <textarea name="question" rows="2" maxlength="2000" required placeholder="Ej.: ¿Qué user-agents usó 1.2.3.4 y qué paths intentó? ¿Hay indicadores usados en campañas conocidas?"></textarea>
+    </label>
+    <div class="filter-actions ask-actions">
+      <button class="btn btn-primary" type="submit">Preguntar</button>
+      <label class="inline-check"><input type="checkbox" name="use_search" value="1"> usar búsqueda web (si el perfil la soporta)</label>
+      <span class="muted small">Se responde en segundo plano; la página se actualiza al terminar.</span>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted small">Solo administradores y analistas pueden escribir en el chat.</p>
   {% endif %}
 </section>
 {% endblock %}

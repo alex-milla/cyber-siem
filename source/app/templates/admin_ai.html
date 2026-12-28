@@ -4,7 +4,7 @@
 <div class="page-head">
   <div>
     <h1>IA / APIs</h1>
-    <p class="muted">Proveedores y cadenas por tarea para el análisis de campañas, triaje, resumen del informe y consultas ad-hoc. Las claves API se guardan cifradas (AES-256-GCM con clave derivada de <code>APP_SECRET_KEY</code>) y nunca se muestran.</p>
+    <p class="muted">Proveedores y cadenas por tarea para los agentes de campaña (extracción de indicadores, OSINT con web_search, informe y chat), triaje, resumen del informe y consultas ad-hoc. Las claves API se guardan cifradas (AES-256-GCM con clave derivada de <code>APP_SECRET_KEY</code>) y nunca se muestran.</p>
   </div>
 </div>
 
@@ -48,7 +48,7 @@
   {% if profiles %}
   <div class="table-wrap">
     <table class="data">
-      <thead><tr><th>Nombre</th><th>Proveedor</th><th>Base URL</th><th>Modelo</th><th>Ventana</th><th>max_tokens</th><th>Timeout</th><th>Clave</th><th>Acciones</th></tr></thead>
+      <thead><tr><th>Nombre</th><th>Proveedor</th><th>Base URL</th><th>Modelo</th><th>Ventana</th><th>max_tokens</th><th>Timeout</th><th>Web search</th><th>Clave</th><th>Acciones</th></tr></thead>
       <tbody>
         {% for p in profiles %}
         <tr>
@@ -59,6 +59,7 @@
           <td class="mono small">{% if p.context_tokens %}{{ p.context_tokens }}{% else %}auto{% endif %}</td>
           <td class="mono small">{{ p.max_tokens }}</td>
           <td class="mono small">{{ p.timeout }} s</td>
+          <td class="small">{% if p.web_search %}<span class="badge status-new">web_search</span>{% else %}<span class="muted">—</span>{% endif %}</td>
           <td class="small">
             {% if profile_encrypted.get(p.id) %}<span class="badge status-analyzed">cifrada en BD</span>
             {% elif profile_keys.get(p.id) %}<span class="badge status-new">variable de entorno</span>
@@ -120,6 +121,7 @@
       <input type="number" name="timeout" value="{{ edit_profile.timeout if edit_profile else 120 }}" min="5" max="3600">
     </label>
     <label class="inline-check"><input type="checkbox" name="is_default" value="1" {{ 'checked' if edit_profile and edit_profile.is_default }}> Predeterminado</label>
+    <label class="inline-check"><input type="checkbox" name="web_search" value="1" {{ 'checked' if edit_profile and edit_profile.web_search }}> Búsqueda web en servidor (Unsloth `web_search`)</label>
     {% if edit_profile and profile_encrypted.get(edit_profile.id) %}
     <label class="inline-check"><input type="checkbox" name="remove_key" value="1"> Borrar clave guardada</label>
     {% endif %}
@@ -128,7 +130,7 @@
       {% if edit_profile %}<a class="btn" href="/admin/ai">Cancelar</a>{% endif %}
     </div>
   </form>
-  <p class="muted small">«Probar» hace un ping corto (16 tokens, 20 s). «Listar modelos» consulta <code>/v1/models</code> o <code>/api/tags</code> y permite aplicar el elegido. «Detectar ventana» usa <code>/props</code> en llama.cpp locales o la ventana conocida del modelo.</p>
+  <p class="muted small">«Probar» hace un ping corto (16 tokens, 20 s). «Listar modelos» consulta <code>/v1/models</code> o <code>/api/tags</code> y permite aplicar el elegido. «Detectar ventana» usa <code>/props</code> en servidores locales (Unsloth/llama.cpp); si no se detecta, indica <code>context_tokens</code> a mano (para locales sin ventana conocida se usa un valor conservador de 8192 tokens). «Búsqueda web» envía <code>enable_tools</code>, <code>enabled_tools: ["web_search"]</code> y <code>permission_mode: "off"</code> solo a ese perfil local; requiere un token de Unsloth con permiso para ejecutar herramientas.</p>
 </section>
 
 <section class="card">

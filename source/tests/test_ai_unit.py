@@ -14,7 +14,7 @@ from ai import router as ai_router
 from ai.client import AiProvider, ProviderError
 from ai.router import AiError, TriageSummary, _extract_json
 from ai.sanitizer import sanitize, sanitize_ip
-from ai.schemas import CampaignAnalysis, FrameworkMatch
+from ai.schemas import CampaignAnalysis, ChunkExtraction, FrameworkMatch, Indicator, OsintReport
 from app.models import AiAnalysis, Campaign, Tenant, Zone
 
 
@@ -312,15 +312,25 @@ def make_ai_db(tmp_path):
     return eng
 
 
-def test_analyze_campaign_guarda_analisis_y_marca_analyzed(tmp_path, monkeypatch):
+def test_analyze_campaign_pipeline_de_agentes_guarda_analisis_y_marca_analyzed(tmp_path, monkeypatch):
     eng = make_ai_db(tmp_path)
-    seen: dict = {}
+    calls: list[dict] = []
 
-    def fake_run_task(task, system, user, validators, config=None):
-        seen["task"] = task
-        seen["user"] = json.loads(user)
-        seen["system"] = system
-        return {"provider": "fake-local", "model": "modelo-1", "validated": CampaignAnalysis.model_validate(valid_payload())}
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        calls.append({"task": task, "system": system, "user": json.loads(user)})
+        if task == "extraccion_indicadores":
+            chunk = json.loads(user)
+            ind = Indicator(type="ip", value="1.2.3.4", role="scanner_ip", count=5,
+                            confidence=0.8, suggested_ioc=True, source="logs")
+            validated = ChunkExtraction(summary="tráfico de prueba", indicators=[ind],
+                                        behaviors=["5 eventos desde 1.2.3.4"], evidence=[])
+        elif task == "osint_campania":
+            validated = OsintReport(status="skipped", queries=[], findings=[], known_campaigns=[],
+                                    summary="", limitations=["sin resultados"])
+        else:
+            validated = CampaignAnalysis.model_validate(valid_payload())
+        return {"provider": "fake-local", "model": "modelo-1", "validated": validated,
+                "tools_used": task == "osint_campania"}
 
     monkeypatch.setattr(ai_router, "run_task", fake_run_task)
     with Session(eng) as s:
@@ -331,13 +341,20 @@ def test_analyze_campaign_guarda_analisis_y_marca_analyzed(tmp_path, monkeypatch
         payload = json.loads(analysis.payload)
         assert payload["verdict"] == "brute_force" and payload["mitre_attack"] == ["T1110"]
         assert payload["framework_similarity"]["matches"] == ["ARTEX"]
+        # Si el analista no repite indicadores, se conservan los del extractor
+        assert payload["indicators"] and payload["indicators"][0]["value"] == "1.2.3.4"
         assert analysis.created_at.tzinfo is not None
-        assert seen["task"] == "analisis_profundo"
-        assert seen["system"] == ai_router.SYSTEM_PROMPT
-        # El contexto enviado a la IA es el JSON de la spec
-        assert seen["user"]["campaign_id"] == "cmp-ai-new" and seen["user"]["zone"] == "alexmilla.net"
-        assert seen["user"]["tenant"] == "alex-proyectos" and seen["user"]["events"] == 5
-        assert "related_events_same_tenant_other_zones" in seen["user"]
+        tasks = [c["task"] for c in calls]
+        assert tasks[0] == "extraccion_indicadores" and tasks[-1] == "analisis_profundo"
+        assert "osint_campania" in tasks
+        analyst_call = calls[-1]
+        assert analyst_call["system"] == ai_router.SYSTEM_PROMPT
+        # El contexto del analista incluye los campos base y la extracción
+        ctx = analyst_call["user"]
+        assert ctx["campaign_id"] == "cmp-ai-new" and ctx["zone"] == "alexmilla.net"
+        assert ctx["tenant"] == "alex-proyectos" and ctx["events"] == 5
+        assert "related_events_same_tenant_other_zones" in ctx
+        assert ctx["extracted_indicators"]["indicators"][0]["value"] == "1.2.3.4"
         # Estado: new -> analyzed
         assert s.get(Campaign, "cmp-ai-new").status == "analyzed"
         assert s.get(Campaign, "cmp-ai-conf").status == "confirmed"  # confirmada se respeta

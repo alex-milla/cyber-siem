@@ -1,0 +1,473 @@
+"""Tests de agentes pequeños (v0.0.0.9): chunker, evidencia, extracción troceada, OSINT con
+web_search, pipeline, chat append-only y migración 5."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from sqlalchemy import create_engine, inspect
+from sqlmodel import Session, SQLModel, select
+
+from ai import agents, chunker, registry
+from ai import router as ai_router
+from ai.client import AiProvider, ProviderError
+from ai.router import AiError
+from ai.schemas import (
+    CampaignAnalysis,
+    ChatReply,
+    ChunkExtraction,
+    Indicator,
+    OsintFinding,
+    OsintReport,
+)
+from ai.transport import estimate_tokens
+from app import migrations
+from app.models import (
+    AgentArtifact,
+    AiAnalysis,
+    Campaign,
+    CampaignChatMessage,
+    LlmProfile,
+    LlmTaskConfig,
+    Tenant,
+    Zone,
+)
+
+T0 = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+
+
+class FakeResult:
+    def __init__(self, rows):
+        self.result_rows = rows
+
+
+class EvidenceFakeCH:
+    """ClickHouse falso para build_campaign_context + build_campaign_evidence + chat."""
+
+    def __init__(self, n_events: int = 25):
+        self.n_events = n_events
+        self.queries: list[str] = []
+
+    def query(self, sql, parameters=None, **kwargs):
+        flat = " ".join(sql.split())
+        self.queries.append(flat)
+        if "FROM system.parts" in flat:
+            return FakeResult([])
+        if "GROUP BY zone_id, client_ip" in flat:
+            return FakeResult([("zone-aie", "1.2.3.4", 2, T0 - timedelta(days=5), T0 - timedelta(days=5))])
+        if "zone_id IN {zones:Array(String)}" in flat and "client_ip IN {ips:Array(String)}" in flat:
+            return FakeResult([("zone-aie", 1)])
+        if "SELECT uniqExact(client_ip)" in flat:
+            return FakeResult([(2,)])
+        if flat.startswith("SELECT count() FROM siem.events"):
+            return FakeResult([(self.n_events,)])
+        if "SELECT client_ip, any(asn) AS asn" in flat and "GROUP BY client_ip" in flat:
+            return FakeResult([
+                ("1.2.3.4", 9009, "M247", "RU", 15, T0, T0 + timedelta(minutes=1)),
+                ("5.6.7.8", 48090, "GOOGLE", "US", 10, T0, T0 + timedelta(minutes=2)),
+            ])
+        if "GROUP BY client_ip" in flat:
+            return FakeResult([("1.2.3.4", 15), ("5.6.7.8", 10)])
+        if "GROUP BY asn" in flat:
+            return FakeResult([(9009, "M247", 2, self.n_events)])
+        if "GROUP BY path" in flat:
+            return FakeResult([("/wp-config.php.bak", 20), ("/wp-login.php", 5)])
+        if "GROUP BY user_agent" in flat:
+            return FakeResult([("Mozilla/5.0 (X11; Linux x86_64)", 15), ("ARTEX/1.0", 10)])
+        if "GROUP BY method" in flat:
+            return FakeResult([("", self.n_events)])
+        if "GROUP BY action" in flat:
+            return FakeResult([("block", self.n_events)])
+        if "GROUP BY country" in flat:
+            return FakeResult([("RU", 15), ("US", 10)])
+        if "GROUP BY bucket" in flat:
+            return FakeResult([(T0, 20), (T0 + timedelta(minutes=1), 5)])
+        if "ORDER BY datetime ASC" in flat:
+            rows = []
+            for i in range(self.n_events):
+                rows.append((
+                    T0 + timedelta(seconds=i), "1.2.3.4" if i % 2 else "5.6.7.8",
+                    9009, "M247", "RU" if i % 2 else "US", "", f"/wp-config.php.{i % 3}",
+                    "Mozilla/5.0 (X11; Linux x86_64)" if i % 2 else "ARTEX/1.0",
+                    0, "block", "sensitive-path-probe",
+                ))
+            return FakeResult(rows)
+        if "ORDER BY datetime DESC" in flat:
+            return FakeResult([
+                (T0, "1.2.3.4", 9009, "RU", "", "/wp-config.php.bak", "ARTEX/1.0", "block")
+            ])
+        raise AssertionError("consulta inesperada en EvidenceFakeCH: " + flat)
+
+
+def make_db(tmp_path, *, context_tokens: int = 4096, web_search: bool = True):
+    db = tmp_path / "agents.db"
+    eng = create_engine(f"sqlite:///{db.as_posix()}")
+    SQLModel.metadata.create_all(eng)
+    with Session(eng) as s:
+        t = Tenant(name="alex-proyectos")
+        s.add(t); s.flush()
+        s.add(Zone(cf_zone_id="zone-net", domain="alexmilla.net", tenant_id=t.id, active=True))
+        s.add(Zone(cf_zone_id="zone-aie", domain="aiexplore.tech", tenant_id=t.id, active=True))
+        s.add(Campaign(id="cmp-1", zone_id="zone-net", started_at=T0, ended_at=T0 + timedelta(minutes=5),
+                       event_count=25, status="new", severity="media", rule_name="Sondeo de paths"))
+        p = LlmProfile(
+            name="unsloth-local", provider="custom", api_url="http://10.0.0.198:8888/v1",
+            api_key_encrypted="", api_key_env="", model="unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+            max_tokens=2048, context_tokens=context_tokens, timeout=60, is_default=True,
+            web_search=web_search, created_at=T0, updated_at=T0,
+        )
+        s.add(p); s.flush()
+        for task in ("extraccion_indicadores", "osint_campania", "analisis_profundo", "chat_campania"):
+            s.add(LlmTaskConfig(task=task, chain_json=json.dumps([int(p.id)]), temperature=0.1,
+                                think=False, updated_at=T0))
+        s.commit()
+    return eng
+
+
+def _result(validated, tool=False):
+    return {"provider": "unsloth-local", "model": "nemotron-e4b", "validated": validated, "tools_used": tool}
+
+
+# --------------------------------------------------------------------------- chunker
+
+
+def test_chunker_presupuesto_troceado_y_ventana_conservadora(monkeypatch):
+    assert chunker.effective_window(0) == 8192
+    monkeypatch.setenv("AI_DEFAULT_WINDOW", "2048")
+    assert chunker.effective_window(0) == 2048
+    assert chunker.input_budget(4096, "sys", 800) > 1000
+    with pytest.raises(ValueError, match="demasiado pequeña"):
+        chunker.input_budget(500, "x " * 2000, 800)
+    items = [{"i": i, "ua": "Mozilla/5.0 " * 4} for i in range(40)]
+    chunks = chunker.pack_items(items, 180)
+    assert len(chunks) > 2 and sum(len(c) for c in chunks) == 40
+    for c in chunks:
+        if len(c) > 1:
+            assert estimate_tokens(json.dumps(c, ensure_ascii=False)) <= 180
+    huge = ("línea de log de prueba con texto suficiente para partir\n" * 80)
+    parts = chunker.split_text(huge, 120)
+    assert len(parts) > 2 and all(estimate_tokens(p) <= 160 for p in parts)
+    blocks = chunker.pack_text_blocks(["bloque " * 40, "otro " * 40, "final " * 40], 100)
+    assert len(blocks) >= 3
+
+
+# --------------------------------------------------------------------------- evidencia
+
+
+def test_build_campaign_evidence_agrega_logs_crudos_e_historial(tmp_path):
+    eng = make_db(tmp_path)
+    ch = EvidenceFakeCH(25)
+    with Session(eng) as s:
+        ev = agents._get_evidence("cmp-1", s, ch)
+        assert ev["campaign_id"] == "cmp-1" and ev["zone"] == "alexmilla.net"
+        assert ev["events_total"] == 25 and ev["events_sampled"] == 25
+        assert ev["sample_strategy"] == "todos"
+        assert len(ev["raw_events"]) == 25
+        assert ev["raw_events"][0]["path"].startswith("/wp-config.php")
+        assert ev["ips"][0]["ip"] == "1.2.3.4" and ev["ips"][0]["asn"] == "AS9009"
+        assert ev["paths_detail"][0] == {"path": "/wp-config.php.bak", "count": 20}
+        assert ev["user_agents_detail"][0]["count"] == 15
+        assert ev["timeline"] and ev["timeline"][0]["count"] == 20
+        assert ev["campaign_history"][0]["domain"] == "aiexplore.tech"
+        assert ev["coverage"]["events_total"] == 25 and ev["coverage"]["unique_ips_exact"] == 2
+        assert any("method" in x.lower() for x in ev["limitations"])
+        assert ev["methods"] == [""] or isinstance(ev["methods"], list)
+
+
+def test_merge_extractions_suma_conteos_y_deduplica():
+    a = ChunkExtraction(indicators=[Indicator(type="ip", value="1.2.3.4", count=2, confidence=0.5,
+                                              suggested_ioc=True, tags=["a"], role="scanner")],
+                        behaviors=["b1"], evidence=[], limitations=["l1"])
+    b = ChunkExtraction(indicators=[Indicator(type="ip", value="1.2.3.4", count=3, confidence=0.9,
+                                              tags=["b"], suggested_ioc=False)],
+                        behaviors=["b1", "b2"], evidence=[], limitations=["l1", "l2"])
+    merged = agents.merge_extractions([a, b])
+    assert len(merged["indicators"]) == 1
+    ind = merged["indicators"][0]
+    assert ind["count"] == 5 and ind["confidence"] == 0.9 and ind["suggested_ioc"] is True
+    assert set(ind["tags"]) == {"a", "b"} and ind["role"] == "scanner"
+    assert merged["behaviors"] == ["b1", "b2"] and merged["limitations"] == ["l1", "l2"]
+
+
+# --------------------------------------------------------------------------- extractor troceado / pipeline
+
+
+def test_extractor_trocea_por_ventana_fusiona_y_guarda_artefacto(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=2200, web_search=False)
+    ch = EvidenceFakeCH(70)
+    calls: list[dict] = []
+    progress: list[tuple] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        payload = json.loads(user)
+        calls.append({"task": task, "user": payload, "tokens": estimate_tokens(user), "kwargs": kwargs})
+        assert task == "extraccion_indicadores"
+        n = len(payload.get("events") or [])
+        ind = Indicator(type="ip", value="1.2.3.4", role="scanner_ip", count=n,
+                        confidence=0.8, suggested_ioc=True)
+        return _result(ChunkExtraction(summary="trozo", indicators=[ind],
+                                       behaviors=[f"eventos en trozo {payload.get('chunk_index')}"]))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        budget = agents._task_input_budget(s, "extraccion_indicadores", ai_router.EXTRACT_SYSTEM_PROMPT, 900)
+        art = agents.run_extractor(
+            "cmp-1", session=s, ch=ch,
+            progress_cb=lambda **kw: progress.append((kw.get("phase"), kw.get("done"), kw.get("total"))),
+        )
+        payload = json.loads(art.payload)
+        assert art.agent_id == "extractor_indicadores" and payload["status"] == "ok"
+        assert payload["coverage"]["chunks_total"] >= 2
+        assert payload["coverage"]["chunks_ok"] == payload["coverage"]["chunks_total"]
+        assert len(calls) == payload["coverage"]["chunks_total"]
+        assert all(c["tokens"] <= budget for c in calls)
+        assert [c["user"].get("chunk_index") for c in calls] == list(range(1, len(calls) + 1))
+        # El indicador se fusiona sumando los conteos de todos los trozos
+        ind = next(i for i in payload["indicators"] if i["value"] == "1.2.3.4")
+        assert ind["count"] == sum(len(c["user"].get("events") or []) for c in calls if c["user"].get("events"))
+        assert any(p[0] == "extrayendo" for p in progress)
+        assert payload["coverage"]["events_sampled"] == 70
+
+
+def test_pipeline_completo_extrae_osint_y_analiza(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=True)
+    ch = EvidenceFakeCH(25)
+    calls: list[dict] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        calls.append({"task": task, "kwargs": kwargs, "user": json.loads(user)})
+        if task == "extraccion_indicadores":
+            return _result(ChunkExtraction(
+                summary="extracción",
+                indicators=[Indicator(type="path", value="/wp-config.php.bak", role="target_path",
+                                      count=20, confidence=0.9, suggested_ioc=True),
+                            Indicator(type="user_agent", value="ARTEX/1.0", role="user_agent",
+                                      count=10, confidence=0.7, suggested_ioc=True)],
+                behaviors=["escaneo de backups wp-config"], evidence=[]))
+        if task == "osint_campania":
+            assert kwargs.get("server_tools") == ["web_search"] and kwargs.get("require_tools") is True
+            return _result(OsintReport(
+                status="ok", queries=["/wp-config.php.bak campaign"],
+                findings=[OsintFinding(indicator="/wp-config.php.bak", summary="visto en escaneos",
+                                       source_url="https://example.test/report", source_title="Reporte",
+                                       known_campaign="scan-wp-config", confidence=0.8, verified=True)],
+                known_campaigns=[{"name": "scan-wp-config", "confidence": 0.8, "evidence": "path",
+                                  "source_url": "https://example.test/report"}],
+                summary="hallazgo", limitations=[]), tool=True)
+        assert task == "analisis_profundo"
+        return _result(CampaignAnalysis.model_validate({
+            "verdict": "recon", "confidence": 0.85, "campaign_type": "sensitive_path_probe",
+            "framework_similarity": {"matches": ["escáneres clásicos"], "evidence": "paths"},
+            "mitre_attack": ["T1083"], "severity": "media",
+            "narrative": "## Resumen\nSondeo de backups.", "recommended_actions": ["Bloquear path"],
+            "false_positive_risk": "bajo", "summary": "Sondeo de configuración",
+            "ioc_candidates": [{"type": "path", "value": "/wp-config.php.bak", "confidence": 0.9,
+                                "reason": "backup de configuración"}],
+            "limitations": ["sin status"],
+        }))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        analysis = agents.analyze_campaign("cmp-1", session=s, ch=ch)
+        assert analysis.campaign_id == "cmp-1" and analysis.verdict == "recon"
+        assert s.get(Campaign, "cmp-1").status == "analyzed"
+        payload = json.loads(analysis.payload)
+        assert payload["summary"] == "Sondeo de configuración"
+        assert payload["osint_status"] == "ok" and payload["ioc_candidates"]
+        # Si el analista no repite indicadores, se conservan los extraídos
+        assert payload["indicators"] and {i["value"] for i in payload["indicators"]} == {
+            "/wp-config.php.bak", "ARTEX/1.0"}
+        tasks = [c["task"] for c in calls]
+        assert tasks[0] == "extraccion_indicadores" and tasks[-1] == "analisis_profundo"
+        assert tasks.count("osint_campania") == 1 and tasks.index("osint_campania") == len(tasks) - 2
+        assert all(t == "extraccion_indicadores" for t in tasks[:-2])
+        # El analista recibe la extracción y el OSINT
+        analyst_ctx = calls[-1]["user"]
+        assert analyst_ctx["extracted_indicators"]["indicators"][0]["value"] == "/wp-config.php.bak"
+        assert analyst_ctx["osint"]["status"] == "ok" and analyst_ctx["osint"]["findings"][0]["verified"] is True
+        assert analyst_ctx["coverage"]["events_total"] == 25
+        assert s.exec(select(AgentArtifact).where(AgentArtifact.agent_id == "extractor_indicadores")).first() is not None
+        assert s.exec(select(AgentArtifact).where(AgentArtifact.agent_id == "osint_web")).first() is not None
+
+
+def test_osint_sin_perfil_web_search_queda_no_disponible(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        assert task == "extraccion_indicadores"
+        return _result(ChunkExtraction(indicators=[Indicator(type="ip", value="1.2.3.4")]))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        art = agents.run_osint("cmp-1", session=s, ch=ch, allow_unavailable=True)
+        payload = json.loads(art.payload)
+        assert payload["status"] == "unavailable"
+        assert "Búsqueda web" in payload["reason"] and payload["findings"] == []
+        with pytest.raises(AiError, match="Búsqueda web"):
+            agents.run_osint("cmp-1", session=s, ch=ch, allow_unavailable=False)
+
+
+def test_registry_require_tools_omite_perfiles_sin_web_search_y_exige_uno(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    with Session(eng) as s:
+        # La cadena tiene un perfil local sin web_search: require_tools debe fallar con mensaje claro
+        with pytest.raises(AiError, match="web_search"):
+            registry._call_chain_once(
+                registry.task_config(s, "osint_campania")["profiles"], "osint_campania", "sys", "{}",
+                temperature=0.2, think=False, mode="json", validators={"osint_campania": OsintReport},
+                session=s, server_tools=["web_search"], require_tools=True,
+            )
+
+
+def test_ai_provider_envia_herramientas_unsloth_solo_en_local_habilitado():
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request):
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"choices": [{"message": {"content": "{\"ok\": true}"},
+                                                     "finish_reason": "stop"}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = AiProvider("unsloth", {
+        "provider": "custom", "base_url": "http://10.0.0.198:8888/v1", "model": "unsloth/Nemotron",
+        "api_key": "x", "server_tools": ["web_search"], "think": False, "max_tokens": 128, "retry_delay": 0,
+    }, http_client=client)
+    assert provider.chat("sys", "user", "unsloth/Nemotron", 0.2, json_mode=True) == "{\"ok\": true}"
+    body = captured[-1]
+    assert body["enable_tools"] is True and body["enabled_tools"] == ["web_search"]
+    assert body["permission_mode"] == "off" and body["stream"] is False
+
+    # En un proveedor cloud no se envían las herramientas de servidor aunque estén en cfg
+    captured.clear()
+    public = AiProvider("mistral", {
+        "provider": "mistral", "base_url": "https://api.mistral.ai/v1", "model": "mistral-small-latest",
+        "api_key": "x", "server_tools": ["web_search"], "think": False, "max_tokens": 128, "retry_delay": 0,
+    }, http_client=client)
+    public.chat("sys", "user", "mistral-small-latest", 0.2, json_mode=True)
+    assert "enable_tools" not in captured[-1] and "enabled_tools" not in captured[-1]
+
+    # Sin server_tools no se envía nada
+    captured.clear()
+    plain = AiProvider("llama", {
+        "provider": "custom", "base_url": "http://10.0.0.9:8080/v1", "model": "m",
+        "api_key": "", "think": False, "max_tokens": 128, "retry_delay": 0,
+    }, http_client=client)
+    plain.chat("sys", "user", "m", 0.2, json_mode=True)
+    assert "enable_tools" not in captured[-1]
+
+
+# --------------------------------------------------------------------------- chat
+
+
+def test_chat_append_only_correccion_y_contexto(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+    calls: list[dict] = []
+    replies = [
+        ChatReply(answer="La IP 1.2.3.4 usó ARTEX/1.0 y /wp-config.php.bak.",
+                  sources=["logs ClickHouse", "informe"]),
+        ChatReply(answer="Matiz: 5.6.7.8 usó Mozilla/5.0.", contradicts_previous=True,
+                  correction_note="El mensaje anterior atribuyó el UA a 1.2.3.4; los logs muestran ambos.",
+                  sources=["logs ClickHouse"]),
+    ]
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        calls.append({"task": task, "user": json.loads(user), "tokens": estimate_tokens(user), "kwargs": kwargs})
+        assert task == "chat_campania"
+        return _result(replies.pop(0))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        # Análisis previo que no debe modificarse
+        original = json.dumps({"verdict": "recon", "narrative": "informe original", "indicators": []})
+        analysis = AiAnalysis(campaign_id="cmp-1", provider="p", model="m", verdict="recon",
+                              confidence=0.8, payload=original, created_at=T0)
+        s.add(analysis); s.commit(); s.refresh(analysis)
+        u1 = CampaignChatMessage(campaign_id="cmp-1", role="user", author_username="ana",
+                                 content="¿Qué UA usó 1.2.3.4?", created_at=T0)
+        s.add(u1); s.commit(); s.refresh(u1)
+        budget = agents._task_input_budget(s, "chat_campania", ai_router.CHAT_SYSTEM_PROMPT, 1500)
+        a1 = agents.run_campaign_chat_reply("cmp-1", u1.id, session=s, ch=ch)
+        assert a1.role == "assistant" and "1.2.3.4" in a1.content and a1.correction_of_id is None
+        meta1 = json.loads(a1.sources_json)
+        assert meta1["contradicts_previous"] is False and "logs ClickHouse" in meta1["sources"]
+        first = calls[0]
+        assert first["tokens"] <= budget
+        assert first["user"]["pregunta"] == "¿Qué UA usó 1.2.3.4?"
+        assert first["user"]["informe_actual"]["narrative"] == "informe original"
+        assert first["user"]["logs_relevantes"]  # recuperados de ClickHouse
+        assert first["kwargs"].get("server_tools") is None
+
+        u2 = CampaignChatMessage(campaign_id="cmp-1", role="user", author_username="ana",
+                                 content="¿Y 1.2.3.4 tiene algo que ver con campañas conocidas?", created_at=T0)
+        s.add(u2); s.commit(); s.refresh(u2)
+        a2 = agents.run_campaign_chat_reply("cmp-1", u2.id, session=s, ch=ch)
+        assert a2.correction_of_id == a1.id and a2.role == "assistant"
+        meta2 = json.loads(a2.sources_json)
+        assert meta2["contradicts_previous"] is True and "mensaje anterior" in meta2["correction_note"].lower()
+        history = calls[1]["user"]["historial"]
+        assert [h["role"] for h in history] == ["user", "assistant", "user"]
+        assert history[1]["content"] == a1.content
+        # Nada anterior se modifica: análisis, mensajes y orden append-only
+        s.refresh(analysis); s.refresh(u1); s.refresh(a1)
+        assert analysis.payload == original
+        assert u1.content == "¿Qué UA usó 1.2.3.4?" and a1.content.startswith("La IP")
+        msgs = list(s.exec(select(CampaignChatMessage).order_by(CampaignChatMessage.id)).all())
+        assert [m.role for m in msgs] == ["user", "assistant", "user", "assistant"]
+        assert len(msgs) == 4
+
+
+def test_chat_valida_pregunta_y_mensaje(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path)
+    with Session(eng) as s:
+        for bad in ("", "   ", "x" * (agents.MAX_CHAT_QUESTION_LENGTH + 1)):
+            with pytest.raises(agents.AgentError):
+                agents.clean_chat_question(bad)
+        with pytest.raises(AiError, match="no encontrado"):
+            agents.run_campaign_chat_reply("cmp-1", 999, session=s, ch=None)
+
+
+# --------------------------------------------------------------------------- migración 5
+
+
+def test_migracion_5_desde_v4_anade_tablas_columna_e_indice(tmp_path):
+    db = tmp_path / "v4.db"
+    eng = create_engine(f"sqlite:///{db.as_posix()}")
+    # BD mínima en versión 4 con llm_profile sin web_search
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE llm_profile (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, provider VARCHAR NOT NULL DEFAULT 'custom', "
+            "api_url VARCHAR NOT NULL DEFAULT '', api_key_encrypted VARCHAR NOT NULL DEFAULT '', api_key_env VARCHAR NOT NULL DEFAULT '', "
+            "model VARCHAR NOT NULL DEFAULT '', max_tokens INTEGER NOT NULL DEFAULT 2048, context_tokens INTEGER NOT NULL DEFAULT 0, "
+            "timeout INTEGER NOT NULL DEFAULT 120, is_default BOOLEAN NOT NULL DEFAULT 0, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO llm_profile (name, provider, api_url, model, created_at, updated_at) "
+            "VALUES ('unsloth-local', 'custom', 'http://10.0.0.198:8888/v1', 'unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF', "
+            "'2026-12-27 10:00:00', '2026-12-27 10:00:00')"
+        )
+        conn.exec_driver_sql("INSERT INTO llm_profile (name, provider, api_url, model, created_at, updated_at) "
+                             "VALUES ('otro', 'mistral', 'https://api.mistral.ai/v1', 'm', '2026-12-27 10:00:00', '2026-12-27 10:00:00')")
+        conn.exec_driver_sql("PRAGMA user_version = 4")
+    applied = migrations.apply_migrations(eng)
+    assert applied == [5] and migrations.schema_version(eng) == 5
+    tables = set(inspect(eng).get_table_names())
+    assert {"agent_artifact", "campaign_chat_message"} <= tables
+    cols = {c["name"] for c in inspect(eng).get_columns("llm_profile")}
+    assert "web_search" in cols
+    with eng.connect() as conn:
+        rows = dict(conn.exec_driver_sql("SELECT name, web_search FROM llm_profile").fetchall())
+        assert rows["unsloth-local"] == 1 and rows["otro"] == 0
+        assert conn.exec_driver_sql("SELECT count(*) FROM agent_artifact").scalar() == 0
+        assert conn.exec_driver_sql("SELECT count(*) FROM campaign_chat_message").scalar() == 0
+    assert migrations.apply_migrations(eng) == []  # idempotente

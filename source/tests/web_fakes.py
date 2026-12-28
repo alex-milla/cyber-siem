@@ -86,6 +86,9 @@ class WebFakeClickHouse:
         # Para el contexto de campañas (detección): lista ordenada (subcadena SQL, filas)
         self.context_rows: list[tuple[str, list[tuple]]] | None = None
         self.related_rows: list[tuple] = [("zone-aie", 5)]
+        # Activar el fake de contexto/evidencia agregada (por defecto el contexto falla,
+        # como esperan los tests históricos que no fijan context_rows).
+        self.fake_campaign_support = False
         # Para informes semanales: lista ordenada (subcadena SQL, filas)
         self.report_rows: list[tuple[str, list[tuple]]] | None = None
         self.fail = False
@@ -97,6 +100,75 @@ class WebFakeClickHouse:
         self.daily_rows.append((day, zone_id, requests, blocked, unique_ips, threats))
 
     # -- API de clickhouse-connect ---------------------------------------
+    def _campaign_query(self, flat: str, params: dict[str, Any]) -> FakeResult:
+        """Fake de contexto/evidencia/chat para una campaña concreta (zone_id = {zone:String})."""
+        zone = str(params.get("zone") or "")
+        rows = [r for r in self.event_rows if r[1] == zone] if zone else list(self.event_rows)
+        if "SELECT count()" in flat:
+            return FakeResult([(len(rows),)])
+        if "SELECT uniqExact(client_ip)" in flat:
+            return FakeResult([(len({r[2] for r in rows}),)])
+        if "min(datetime) AS first_seen" in flat and "GROUP BY client_ip" in flat:
+            agg: dict[str, list[Any]] = {}
+            for r in rows:
+                cur = agg.setdefault(str(r[2]), [r[2], r[3], r[4], r[5], 0, r[0], r[0]])
+                cur[4] += 1
+                cur[5] = min(cur[5], r[0]); cur[6] = max(cur[6], r[0])
+            return FakeResult([tuple(v) for v in agg.values()])
+        if "GROUP BY client_ip" in flat:
+            agg2: dict[str, int] = {}
+            for r in rows:
+                agg2[str(r[2])] = agg2.get(str(r[2]), 0) + 1
+            return FakeResult([(ip, n) for ip, n in agg2.items()])
+        if "GROUP BY asn" in flat:
+            agg3: dict[int, list[Any]] = {}
+            for r in rows:
+                cur = agg3.setdefault(int(r[3] or 0), [int(r[3] or 0), r[4], set(), 0])
+                cur[2].add(r[2]); cur[3] += 1
+            return FakeResult([(a, name, len(ips), n) for a, name, ips, n in agg3.values()])
+        if "GROUP BY path" in flat:
+            agg4: dict[str, int] = {}
+            for r in rows:
+                if r[7]:
+                    agg4[str(r[7])] = agg4.get(str(r[7]), 0) + 1
+            return FakeResult([(p, n) for p, n in agg4.items()])
+        if "GROUP BY user_agent" in flat:
+            agg5: dict[str, int] = {}
+            for r in rows:
+                if r[11]:
+                    agg5[str(r[11])] = agg5.get(str(r[11]), 0) + 1
+            return FakeResult([(u, n) for u, n in agg5.items()])
+        if "GROUP BY method" in flat:
+            return FakeResult([("", len(rows))])
+        if "GROUP BY action" in flat:
+            agg6: dict[str, int] = {}
+            for r in rows:
+                agg6[str(r[9] or "unknown")] = agg6.get(str(r[9] or "unknown"), 0) + 1
+            return FakeResult([(a, n) for a, n in agg6.items()])
+        if "GROUP BY country" in flat:
+            agg7: dict[str, int] = {}
+            for r in rows:
+                agg7[str(r[5] or "XX")] = agg7.get(str(r[5] or "XX"), 0) + 1
+            return FakeResult([(c, n) for c, n in agg7.items()])
+        if "GROUP BY bucket" in flat:
+            return FakeResult([(rows[0][0], len(rows))] if rows else [])
+        if "ORDER BY datetime ASC" in flat:
+            m_lim = re.search(r"LIMIT (\d+)", flat)
+            lim = int(m_lim.group(1)) if m_lim else 600
+            out_rows = sorted(rows, key=lambda r: r[0])[:lim]
+            return FakeResult([
+                (r[0], r[2], r[3], r[4], r[5], r[6], r[7], r[11], r[8], r[9], r[10])
+                for r in out_rows
+            ])
+        if "ORDER BY datetime DESC" in flat and "OFFSET" not in flat:
+            m_lim2 = re.search(r"LIMIT (\d+)", flat)
+            lim2 = int(m_lim2.group(1)) if m_lim2 else 60
+            out_rows = sorted(rows, key=lambda r: r[0], reverse=True)[:lim2]
+            return FakeResult([
+                (r[0], r[2], r[3], r[5], r[6], r[7], r[11], r[9]) for r in out_rows
+            ])
+        raise AssertionError(f"consulta de campaña inesperada en WebFakeClickHouse: {flat}")
+
     def query(self, sql: str, parameters: dict[str, Any] | None = None, **_: Any) -> FakeResult:
         flat = " ".join(sql.split())
         params = dict(parameters or {})
@@ -119,6 +191,14 @@ class WebFakeClickHouse:
                         return FakeResult(rows)
                 raise AssertionError(f"consulta de contexto inesperada en WebFakeClickHouse: {flat}")
             return FakeResult(self.related_rows)
+        # Consultas de contexto/evidencia/chat de una campaña (solo si el test lo activa)
+        if self.fake_campaign_support and self.context_rows is None and "FROM siem.events" in flat:
+            if "zone_id IN {zones:Array(String)}" in flat and "client_ip IN {ips:Array(String)}" in flat:
+                return FakeResult([])
+            if "zone_id = {zone:String}" not in flat:
+                pass  # sigue con las ramas normales (daily_stats, eventos, etc.)
+            else:
+                return self._campaign_query(flat, params)
         zones = set(str(z) for z in (params.get("zones") or []))
         if "FROM siem.daily_stats FINAL" in flat and "GROUP BY day" in flat:
             agg: dict[date, list[int]] = {}

@@ -18,6 +18,7 @@ Historial:
   2. Campaign: triage_priority, triage_one_liner, triaged_at; tabla aiquery
   3. Tablas llm_profile, llm_task, llm_job, llm_lock, llm_call_log (config IA en BD)
   4. Tabla app_setting (ajustes editables desde Admin → Ajustes)
+  5. Agentes/chat: llm_profile.web_search, tablas agent_artifact y campaign_chat_message
 """
 from __future__ import annotations
 
@@ -160,12 +161,53 @@ def _m004_app_settings(conn: Any) -> None:
     )
 
 
+def _m005_agents_chat(conn: Any) -> None:
+    """Agentes pequeños y chat de campaña: flag web_search, artefactos y mensajes append-only."""
+    cols = _columns(conn, "llm_profile")
+    if "web_search" not in cols:
+        conn.exec_driver_sql("ALTER TABLE llm_profile ADD COLUMN web_search BOOLEAN NOT NULL DEFAULT 0")
+    # Heurística de migración: activar búsqueda web en perfiles que parezcan Unsloth local.
+    conn.exec_driver_sql(
+        "UPDATE llm_profile SET web_search = 1 WHERE web_search = 0 AND ("
+        "lower(name) LIKE '%unsloth%' OR lower(api_url) LIKE '%unsloth%' OR lower(model) LIKE '%unsloth%')"
+    )
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS agent_artifact ("
+        "id INTEGER PRIMARY KEY, "
+        "campaign_id VARCHAR NOT NULL, "
+        "agent_id VARCHAR NOT NULL, "
+        "provider VARCHAR NOT NULL DEFAULT '', "
+        "model VARCHAR NOT NULL DEFAULT '', "
+        "payload VARCHAR NOT NULL DEFAULT '{}', "
+        "created_at DATETIME NOT NULL)"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_artifact_campaign_id ON agent_artifact (campaign_id)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_agent_artifact_agent_id ON agent_artifact (agent_id)")
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS campaign_chat_message ("
+        "id INTEGER PRIMARY KEY, "
+        "campaign_id VARCHAR NOT NULL, "
+        "analysis_id INTEGER, "
+        "role VARCHAR NOT NULL, "
+        "author_user_id INTEGER, "
+        "author_username VARCHAR NOT NULL DEFAULT '', "
+        "content VARCHAR NOT NULL, "
+        "provider VARCHAR NOT NULL DEFAULT '', "
+        "model VARCHAR NOT NULL DEFAULT '', "
+        "sources_json VARCHAR NOT NULL DEFAULT '{}', "
+        "correction_of_id INTEGER, "
+        "created_at DATETIME NOT NULL)"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_campaign_chat_message_campaign_id ON campaign_chat_message (campaign_id)")
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
     (2, _m002_ai_tasks),
     (3, _m003_llm_config),
     (4, _m004_app_settings),
+    (5, _m005_agents_chat),
 ]
 
 

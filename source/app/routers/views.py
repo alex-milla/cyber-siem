@@ -29,7 +29,17 @@ from app.auth import (
     verify_password,
 )
 from app.deps import get_ch, get_db
-from app.models import AiAnalysis, AiQuery, Campaign, Ioc, PollState, Tenant, User
+from app.models import (
+    AgentArtifact,
+    AiAnalysis,
+    AiQuery,
+    Campaign,
+    CampaignChatMessage,
+    Ioc,
+    PollState,
+    Tenant,
+    User,
+)
 from app.scope import Scope, resolve_scope
 from app.templating import IOC_SOURCES, IOC_TYPES, render
 from app.timeutils import iso_z, utcnow
@@ -427,7 +437,12 @@ def campaigns_page(
 CAMPAIGN_OK_MESSAGES = {
     "analyzed": "Análisis con IA completado.",
     "queued": "Análisis con IA en cola; el resultado aparecerá aquí al terminar.",
+    "agent_queued": "Agente en cola; el resultado aparecerá aquí al terminar.",
+    "chat_queued": "Pregunta en cola; la respuesta aparecerá en el chat al terminar.",
+    "ioc_saved": "IoC guardado correctamente (fuente ai).",
+    "ioc_exists": "Ese IoC ya existía con fuente ai.",
 }
+CAMPAIGN_JOB_KINDS = ("analyze_campaign", "run_agent", "campaign_chat")
 
 
 def _campaign_for_scope(session: Session, user: User, campaign_id: str, tenant: str, zone: str) -> tuple[Scope, Campaign]:
@@ -482,9 +497,73 @@ def _render_campaign_detail(
                 payload = parsed
         except (TypeError, ValueError):
             payload = None
+    ioc_candidate_rows: list[dict[str, Any]] = []
+    if payload:
+        for cand in payload.get("ioc_candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            value = str(cand.get("value") or "").strip()
+            if not value:
+                continue
+            ioc_candidate_rows.append({
+                "type": cand.get("type", "other"), "value": value,
+                "role": cand.get("reason", ""), "count": 0,
+                "confidence": cand.get("confidence", 0), "source": "informe",
+            })
     meta = scope.zone_meta()
     zone_meta = meta.get(campaign.zone_id) or {"domain": campaign.zone_id, "tenant": "", "color": ""}
     domain_by_id = {z.cf_zone_id: z.domain for z in scope.all_zones}
+
+    # Artefactos de los agentes pequeños (extracción / OSINT)
+    artifacts: dict[str, dict[str, Any]] = {}
+    for agent_id in ("extractor_indicadores", "osint_web"):
+        art = session.exec(
+            select(AgentArtifact)
+            .where(AgentArtifact.campaign_id == campaign_id, AgentArtifact.agent_id == agent_id)
+            .order_by(AgentArtifact.created_at.desc(), AgentArtifact.id.desc())
+        ).first()
+        if art is not None:
+            try:
+                parsed_art = json.loads(art.payload or "{}")
+                if not isinstance(parsed_art, dict):
+                    parsed_art = {}
+            except (TypeError, ValueError):
+                parsed_art = {}
+            artifacts[agent_id] = {
+                "id": art.id, "provider": art.provider, "model": art.model,
+                "created_at": art.created_at, "payload": parsed_art,
+            }
+
+    # Hilo de chat append-only de la campaña
+    chat_messages: list[dict[str, Any]] = []
+    for msg in session.exec(
+        select(CampaignChatMessage)
+        .where(CampaignChatMessage.campaign_id == campaign_id)
+        .order_by(CampaignChatMessage.id.asc())
+    ).all():
+        try:
+            chat_meta = json.loads(msg.sources_json or "{}")
+            if not isinstance(chat_meta, dict):
+                chat_meta = {}
+        except (TypeError, ValueError):
+            chat_meta = {}
+        correction = None
+        if msg.correction_of_id:
+            correction = session.get(CampaignChatMessage, int(msg.correction_of_id))
+        chat_messages.append({
+            "id": msg.id, "role": msg.role, "content": msg.content, "author": msg.author_username,
+            "provider": msg.provider, "model": msg.model, "created_at": msg.created_at,
+            "meta": chat_meta, "correction_of": correction.id if correction is not None else msg.correction_of_id,
+            "correction_excerpt": (correction.content if correction is not None else "")[:400],
+        })
+
+    from ai import agents as ai_agents
+
+    # Mapa de tipos de indicador del agente a tipos de IoC válidos
+    ioc_type_map = {
+        "ip": "ip", "asn": "asn", "domain": "domain", "user_agent": "user_agent",
+        "path": "path_pattern", "path_pattern": "path_pattern", "user-agent": "user_agent",
+    }
     return render(
         request,
         "campaign.html",
@@ -507,12 +586,19 @@ def _render_campaign_detail(
             "error": error,
             "job": job,
             "reload_url": f"/campaigns/{campaign_id}{scope.qs()}",
+            "agents": ai_agents.list_agents(),
+            "artifacts": artifacts,
+            "extractor": artifacts.get("extractor_indicadores"),
+            "osint": artifacts.get("osint_web"),
+            "chat_messages": chat_messages,
+            "ioc_type_map": ioc_type_map,
+            "ioc_candidate_rows": ioc_candidate_rows,
         },
         status_code=status_code,
     )
 
 
-def _visible_job(session: Session, user: User, job_param: str, *, kind: str, target: str | None = None):
+def _visible_job(session: Session, user: User, job_param: str, *, kind: str | tuple[str, ...], target: str | None = None):
     """Devuelve el LlmJob si el usuario puede verlo (propietario o admin) y es del tipo indicado."""
     from app.models import LlmJob
 
@@ -523,7 +609,8 @@ def _visible_job(session: Session, user: User, job_param: str, *, kind: str, tar
     if job_id is None:
         return None
     job = session.get(LlmJob, job_id)
-    if job is None or job.kind != kind:
+    kinds = (kind,) if isinstance(kind, str) else tuple(kind)
+    if job is None or job.kind not in kinds:
         return None
     if user.role != "admin" and job.requested_by != user.id:
         return None
@@ -545,7 +632,7 @@ def campaign_detail(
     ch: Any = Depends(get_ch),
 ):
     scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
-    visible_job = _visible_job(session, user, job, kind="analyze_campaign", target=campaign_id)
+    visible_job = _visible_job(session, user, job, kind=CAMPAIGN_JOB_KINDS, target=campaign_id)
     return _render_campaign_detail(
         request,
         campaign_id,
@@ -596,6 +683,132 @@ def campaign_analyze(
             error=f"No se pudo encolar el análisis con IA: {exc}", status_code=500,
         )
     return RedirectResponse(f"/campaigns/{campaign_id}{scope.qs(ok='queued', job=queued.id)}", status_code=303)
+
+
+@router.post("/campaigns/{campaign_id}/agents/{agent_id}")
+def campaign_run_agent(
+    campaign_id: str,
+    agent_id: str,
+    request: Request,
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    """Encola un agente pequeño concreto (extracción, OSINT o informe) para la campaña."""
+    from ai import agents as ai_agents
+    from ai import jobs as ai_jobs
+
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    if agent_id not in ai_agents.AGENTS_BY_ID:
+        raise HTTPException(status_code=404, detail="Agente no encontrado")
+    if ch is None:
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, ch,
+            error="ClickHouse no disponible: no se puede ejecutar el agente.", status_code=503,
+        )
+    try:
+        queued = ai_jobs.enqueue_job(
+            session, kind="run_agent", target=campaign_id,
+            params={"campaign_id": campaign_id, "agent_id": agent_id, "user_id": user.id, "username": user.username},
+            requested_by=user.id, username=user.username,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("campaign_run_agent: no se pudo encolar")
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, ch,
+            error=f"No se pudo encolar el agente: {exc}", status_code=500,
+        )
+    return RedirectResponse(
+        f"/campaigns/{campaign_id}{scope.qs(ok='agent_queued', job=queued.id)}#agentes", status_code=303
+    )
+
+
+@router.post("/campaigns/{campaign_id}/chat")
+def campaign_chat_submit(
+    campaign_id: str,
+    request: Request,
+    question: str = Form(""),
+    use_search: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    """Añade la pregunta del analista al hilo (append-only) y encola la respuesta IA."""
+    from ai import agents as ai_agents
+    from ai import jobs as ai_jobs
+
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    try:
+        text = ai_agents.clean_chat_question(question)
+    except ai_agents.AgentError as exc:
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, None, error=str(exc), status_code=400,
+        )
+    msg = CampaignChatMessage(
+        campaign_id=campaign_id, role="user", author_user_id=int(user.id) if user.id is not None else None,
+        author_username=user.username, content=text, created_at=utcnow(),
+    )
+    session.add(msg)
+    session.commit()
+    session.refresh(msg)
+    try:
+        queued = ai_jobs.enqueue_job(
+            session, kind="campaign_chat", target=campaign_id,
+            params={"campaign_id": campaign_id, "message_id": msg.id, "use_search": bool(use_search),
+                    "user_id": user.id, "username": user.username},
+            requested_by=user.id, username=user.username,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("campaign_chat_submit: no se pudo encolar")
+        return RedirectResponse(f"/campaigns/{campaign_id}{scope.qs()}#chat", status_code=303)
+    return RedirectResponse(
+        f"/campaigns/{campaign_id}{scope.qs(ok='chat_queued', job=queued.id)}#chat", status_code=303
+    )
+
+
+@router.post("/campaigns/{campaign_id}/iocs")
+def campaign_save_ioc(
+    campaign_id: str,
+    request: Request,
+    type: str = Form(""),
+    value: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+):
+    """Guarda manualmente un IoC candidato mostrado en el informe (fuente `ai`)."""
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    ioc_type = (type or "").strip().lower()
+    ioc_value = (value or "").strip()[:500]
+    ok = "ioc_saved"
+    if ioc_type not in IOC_TYPES or not ioc_value:
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, None,
+            error="IoC no válido: tipo o valor incorrecto.", status_code=400,
+        )
+    if ioc_type == "ip":
+        try:
+            ioc_value = str(ipaddress.ip_address(ioc_value))
+        except ValueError:
+            return _render_campaign_detail(
+                request, campaign_id, scope, user, session, None,
+                error="El valor no es una IP válida.", status_code=400,
+            )
+    exists = session.exec(
+        select(Ioc).where(Ioc.type == ioc_type, Ioc.value == ioc_value, Ioc.source == "ai")
+    ).first()
+    if exists is None:
+        session.add(Ioc(type=ioc_type, value=ioc_value, source="ai", created_at=utcnow()))
+        session.commit()
+    else:
+        ok = "ioc_exists"
+    return RedirectResponse(
+        f"/campaigns/{campaign_id}{scope.qs(ok=ok)}#indicadores", status_code=303
+    )
 
 
 @router.post("/campaigns/{campaign_id}/status")
