@@ -111,9 +111,10 @@ Reglas:
 Responde EXCLUSIVAMENTE con UN único objeto JSON {...} (nunca un array [...]), sin vallas ni texto extra:
 {answer, contradicts_previous: bool, correction_note, sources: [texto]}"""
 
-SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás un JSON con la evidencia
-de una campaña (logs agregados, indicadores extraídos y hallazgos OSINT con fuentes). Redacta un
-INFORME COMPLETO y útil para un analista SOC, basado en evidencia:
+SYSTEM_PROMPT = """Eres el ANALISTA FINAL de la campaña (NO eres el extractor). Devuelve SIEMPRE un ÚNICO objeto JSON
+{...} con el esquema de abajo; NUNCA devuelvas un indicador suelto ({"type": "ip", ...}) ni un array [...] de indicadores.
+Recibirás un JSON con la evidencia de una campaña (logs agregados, indicadores extraídos y hallazgos OSINT con fuentes).
+Redacta un INFORME COMPLETO y útil para un analista SOC, basado en evidencia:
 
 1. `summary`: resumen ejecutivo breve de qué ha pasado y qué indica.
 2. `verdict` (malicious_scan | brute_force | credential_stuffing | recon | benign | unknown),

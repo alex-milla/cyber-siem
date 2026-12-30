@@ -711,6 +711,97 @@ def test_transform_desenvuelve_array_y_doble_codificado_para_analisis():
         registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo", "[]")
 
 
+def test_unwrap_json_rechaza_indicador_para_analisis_y_elige_valido():
+    valid = {
+        "verdict": "recon", "confidence": 0.7, "campaign_type": "scan", "framework_similarity": {},
+        "severity": "media", "narrative": "n", "false_positive_risk": "bajo",
+    }
+    indicator = {"type": "ip", "value": "1.2.3.4", "suggested_ioc": True}
+    # Un indicador suelto o una lista de indicadores NO es un CampaignAnalysis
+    for raw in (json.dumps(indicator), json.dumps([indicator]), json.dumps([indicator, {"type": "path", "value": "/x"}])):
+        with pytest.raises(ValueError) as exc:
+            registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo", raw)
+        msg = str(exc.value)
+        assert "no tiene forma de CampaignAnalysis" in msg and "faltan claves" in msg
+        assert "verdict" in msg and "type" in msg  # se ve el preview del indicador
+    # Lista con un objeto válido entre indicadores: elige el válido
+    res = registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo",
+                              json.dumps([indicator, valid]))
+    assert res["validated"].verdict == "recon"
+    # Chat: lista con un objeto con answer (ignora ruido sin answer)
+    res_chat = registry._transform("json", {"chat_campania": ChatReply}, "chat_campania",
+                                   json.dumps([{"foo": 1}, {"answer": "hola", "sources": []}]))
+    assert res_chat["validated"].answer == "hola"
+    with pytest.raises(ValueError, match="no tiene forma de ChatReply"):
+        registry._transform("json", {"chat_campania": ChatReply}, "chat_campania",
+                            json.dumps([{"foo": 1}]))
+
+
+def test_run_analyst_reintento_compacto_y_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+    valid = {
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan", "framework_similarity": {},
+        "severity": "media", "narrative": "informe del modelo", "false_positive_risk": "bajo",
+    }
+    calls: list[dict] = []
+
+    def make_fake(mode: str):
+        def fake_run_task(task, system, user, validators, config=None, **kwargs):
+            assert task == "analisis_profundo"
+            calls.append({"tokens": estimate_tokens(user), "payload": json.loads(user)})
+            if mode == "always_fail" or len(calls) == 1:
+                raise AiError("Toda la cadena 'analisis_profundo' falló. Último error: ValidationError: "
+                              "el JSON no tiene forma de CampaignAnalysis")
+            return _result(CampaignAnalysis.model_validate(valid))
+        return fake_run_task
+
+    with Session(eng) as s:
+        art = agents.save_artifact(s, "cmp-1", "extractor_indicadores", {
+            "status": "ok",
+            "indicators": [
+                {"type": "ip", "value": "1.2.3.4", "role": "scanner_ip", "count": 15,
+                 "confidence": 0.9, "suggested_ioc": True, "source": "logs", "tags": [], "notes": ""},
+                {"type": "path", "value": "/wp-config.php.bak", "role": "target_path", "count": 20,
+                 "confidence": 0.8, "suggested_ioc": True, "source": "logs", "tags": [], "notes": ""},
+            ],
+            "behaviors": ["Sondeo de backups de wp-config"],
+            "evidence": [{"claim": "Sondeo", "evidence": "20 eventos a /wp-config.php.bak", "confidence": 0.9, "source": "logs"}],
+            "limitations": ["Sin method/status"],
+        }, provider="unsloth-local", model="qwen")
+        # 1) Primer intento falla; el reintento compacto devuelve análisis válido
+        monkeypatch.setattr(ai_router, "run_task", make_fake("retry_ok"))
+        a1 = agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=art)
+        p1 = json.loads(a1.payload)
+        assert p1["verdict"] == "recon" and p1["analysis_fallback"] is False
+        assert len(calls) == 2 and calls[1]["tokens"] <= calls[0]["tokens"]
+        assert "analista final" in calls[0]["payload"]["task"]
+        assert a1.provider == "unsloth-local"
+
+        # 2) Ambos intentos fallan -> informe de respaldo determinista con la extracción
+        calls.clear()
+        monkeypatch.setattr(ai_router, "run_task", make_fake("always_fail"))
+        s.get(Campaign, "cmp-1").status = "new"; s.add(s.get(Campaign, "cmp-1")); s.commit()
+        a2 = agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=art)
+        p2 = json.loads(a2.payload)
+        assert a2.provider == "fallback" and a2.model == "evidencia+agentes"
+        assert p2["analysis_fallback"] is True and a2.verdict == "unknown" and a2.confidence == 0.0
+        assert "informe de respaldo" in p2["fallback_reason"].lower() or "no tiene forma" in p2["fallback_reason"]
+        assert {i["value"] for i in p2["indicators"]} == {"1.2.3.4", "/wp-config.php.bak"}
+        assert p2["ioc_candidates"] and "Informe automático de respaldo" in p2["summary"]
+        assert "Aviso" in p2["narrative"] and "Sondeo de backups" in p2["narrative"]
+        assert p2["limitations"] and any("Sin method/status" in x for x in p2["limitations"])
+        assert p2["analysis_fallback"] is True and p2["coverage"].get("fallback") is True
+        assert len(calls) == 2 and s.get(Campaign, "cmp-1").status == "analyzed"
+
+        # 3) Sin material previo (extractor error) se mantiene el fallo
+        calls.clear()
+        err_art = agents.save_error_artifact(s, "cmp-1", "extractor_indicadores", "falló")
+        with pytest.raises(AiError, match="cadena"):
+            agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=err_art)
+
+
 # --------------------------------------------------------------------------- migración 5
 
 

@@ -181,6 +181,17 @@ def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress
             _close_ch(ch)
         progress("guardando", 1, 1, 98)
         extra = _pipeline_warnings(session, campaign_id)
+        try:
+            ap = json.loads(analysis.payload or "{}")
+        except (TypeError, ValueError):
+            ap = {}
+        if isinstance(ap, dict) and ap.get("analysis_fallback"):
+            extra["analyst_fallback"] = True
+            extra["warnings"] = [
+                f"Analista: informe de respaldo automático — {str(ap.get('fallback_reason') or '')[:300]}"
+            ] + list(extra.get("warnings") or [])
+        else:
+            extra["analyst_fallback"] = False
         return {
             "campaign_id": campaign_id,
             "analysis_id": analysis.id,

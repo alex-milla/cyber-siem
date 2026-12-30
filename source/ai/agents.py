@@ -650,6 +650,7 @@ def _compact_analyst_payload(
     ind_cap = int(caps.get("indicators", 150))
     ev_cap = int(caps.get("evidence", 100))
     return {
+        "task": "informe_final_de_campana (eres el analista final, NO el extractor; devuelve UN objeto CampaignAnalysis)",
         "campaign_id": evidence.get("campaign_id"),
         "zone": evidence.get("zone"),
         "tenant": evidence.get("tenant"),
@@ -716,6 +717,159 @@ def _fit_payload(payload: dict[str, Any], budget: int, build: Callable[[dict[str
     return text
 
 
+def _has_fallback_material(extraction: dict[str, Any], osint: dict[str, Any] | None) -> bool:
+    """Hay datos suficientes de agentes previos para un informe de respaldo útil."""
+    if extraction and extraction.get("status", "ok") == "ok" and (
+        extraction.get("indicators") or extraction.get("behaviors") or extraction.get("evidence")
+    ):
+        return True
+    if osint and (osint.get("findings") or osint.get("known_campaigns")):
+        return True
+    return False
+
+
+def _fallback_analysis_payload(
+    evidence: dict[str, Any],
+    extraction: dict[str, Any],
+    osint: dict[str, Any] | None,
+    reason: str,
+) -> dict[str, Any]:
+    """Construye un CampaignAnalysis de respaldo (determinista) con la evidencia disponible."""
+    from ai.schemas import SEVERITIES
+
+    indicators_raw = extraction.get("indicators") or []
+    indicators: list[dict[str, Any]] = []
+    ioc_candidates: list[dict[str, Any]] = []
+    for ind in indicators_raw[:150]:
+        if not isinstance(ind, dict) or not ind.get("value"):
+            continue
+        item = {
+            "type": ind.get("type", "other"), "value": ind.get("value", ""),
+            "role": ind.get("role", "unknown"), "count": ind.get("count", 0),
+            "first_seen": ind.get("first_seen", ""), "last_seen": ind.get("last_seen", ""),
+            "confidence": ind.get("confidence", 0.0), "source": ind.get("source", "logs"),
+            "tags": ind.get("tags") or [], "suggested_ioc": bool(ind.get("suggested_ioc")),
+            "notes": ind.get("notes", ""),
+        }
+        indicators.append(item)
+        if len(ioc_candidates) < 50 and (
+            item["suggested_ioc"] or (str(item["type"]) in ("ip", "path", "user_agent", "domain") and float(item["confidence"] or 0) >= 0.5)
+        ):
+            ioc_candidates.append({
+                "type": item["type"], "value": item["value"],
+                "confidence": item["confidence"],
+                "reason": item["role"] if item["role"] not in ("", "unknown") else "extraído de los logs",
+            })
+    behaviors = [str(b) for b in (extraction.get("behaviors") or []) if b][:40]
+    observed: list[dict[str, Any]] = []
+    for ev in (extraction.get("evidence") or [])[:60]:
+        if isinstance(ev, dict):
+            observed.append({
+                "claim": ev.get("claim", ""), "evidence": ev.get("evidence", ""),
+                "confidence": ev.get("confidence", 0.5), "source": ev.get("source", "logs"),
+            })
+    if not observed:
+        for b in behaviors[:20]:
+            observed.append({"claim": "Comportamiento observado", "evidence": b,
+                             "confidence": 0.5, "source": "logs"})
+    paths = [p for p in (evidence.get("paths_detail") or []) if isinstance(p, dict)][:8]
+    uas = [u for u in (evidence.get("user_agents_detail") or []) if isinstance(u, dict)][:5]
+    asns = [a for a in (evidence.get("asns") or []) if isinstance(a, dict)][:5]
+    osint = osint or {}
+    osint_findings = [f for f in (osint.get("findings") or []) if isinstance(f, dict)][:40]
+    known_campaigns = [c for c in (osint.get("known_campaigns") or []) if isinstance(c, dict)][:20]
+
+    campaign_id = evidence.get("campaign_id", "")
+    zone = evidence.get("zone", "")
+    events = evidence.get("events_total", evidence.get("events", 0)) or 0
+    unique_ips = evidence.get("unique_ips", 0) or 0
+    summary = (
+        f"Informe automático de respaldo de {zone or campaign_id}: {events} eventos, "
+        f"{unique_ips} IPs únicas y {len(indicators)} indicadores extraídos de los logs."
+    )
+    lines = [
+        "## Resumen",
+        summary,
+        "",
+        "> **Aviso:** el agente analista IA no devolvió un JSON válido; este informe se ha generado "
+        f"automáticamente con la evidencia de logs, extracción y OSINT. Motivo: `{str(reason)[:300]}`",
+        "",
+        "## Indicadores observados",
+    ]
+    if indicators[:25]:
+        for ind in indicators[:25]:
+            lines.append(f"- **{ind['type']}** `{ind['value']}` — rol {ind['role']}, {ind['count']} eventos, "
+                         f"confianza {int(round(float(ind['confidence'] or 0) * 100))}%")
+    else:
+        lines.append("- Sin indicadores estructurados; revisa el contexto y los paths/user-agents.")
+    if behaviors:
+        lines += ["", "## Comportamiento observado"]
+        lines += [f"- {b}" for b in behaviors[:15]]
+    if paths:
+        lines += ["", "## Paths más solicitados"]
+        lines += [f"- `{p.get('path', '')}` ({p.get('count', 0)} eventos)" for p in paths]
+    if uas:
+        lines += ["", "## User-Agents observados"]
+        lines += [f"- `{u.get('user_agent', '')}` ({u.get('count', 0)} eventos)" for u in uas]
+    if asns:
+        lines += ["", "## ASNs"]
+        lines += [f"- {a.get('asn', '')} {a.get('name', '')} ({a.get('events', 0)} eventos)" for a in asns]
+    known = known_campaigns or [f for f in osint_findings if f.get("known_campaign")]
+    if known:
+        lines += ["", "## Campañas conocidas (OSINT)"]
+        for kc in known[:10]:
+            name = kc.get("name") or kc.get("known_campaign") or "campaña"
+            lines.append(f"- {name}")
+    if not known and osint.get("status") and osint.get("status") not in ("ok",):
+        lines += ["", f"OSINT: `{osint.get('status')}` {osint.get('reason') or ''}".strip()]
+
+    limitations: list[str] = []
+    for src in (extraction.get("limitations") or [], evidence.get("limitations") or [],
+                [f"Informe automático de respaldo: {reason}"[:500]]):
+        for item in src:
+            text = str(item).strip()
+            if text and text not in limitations:
+                limitations.append(text[:1000])
+    severity = str(evidence.get("severity") or "").lower()
+    if severity not in SEVERITIES:
+        severity = "media"
+    actions = [
+        "Revisar los indicadores y user-agents extraídos de los logs.",
+        "Validar los paths solicitados y aplicar bloqueo/WAF si procede.",
+        "Repetir el análisis con IA cuando el modelo analista vuelva a estar disponible.",
+    ]
+    hunting: list[str] = []
+    if paths:
+        hunting.append(f"Buscar más peticiones a `{paths[0].get('path', '')}` en los últimos 7 días.")
+    if uas:
+        hunting.append("Cruzar el User-Agent observado con otras campañas del tenant.")
+    payload = {
+        "verdict": "unknown",
+        "confidence": 0.0,
+        "campaign_type": "informe_automatico",
+        "framework_similarity": {"matches": [], "evidence": ""},
+        "mitre_attack": [],
+        "severity": severity,
+        "narrative": "\n".join(lines),
+        "recommended_actions": actions,
+        "false_positive_risk": "medio",
+        "summary": summary,
+        "indicators": indicators,
+        "observed_evidence": observed,
+        "known_campaigns": known_campaigns,
+        "osint_findings": osint_findings,
+        "mitre_details": [],
+        "limitations": limitations[:60],
+        "ioc_candidates": ioc_candidates,
+        "hunting_ideas": hunting,
+        "osint_status": str(osint.get("status") or "skipped"),
+        "coverage": {**(evidence.get("coverage") or {}), "fallback": True},
+        "analysis_fallback": True,
+        "fallback_reason": str(reason)[:1000],
+    }
+    return payload
+
+
 def run_analyst(
     campaign_id: str,
     *,
@@ -743,15 +897,54 @@ def run_analyst(
     base_payload = _compact_analyst_payload(ev, extraction, osint)
     user_text = _fit_payload(base_payload, budget, lambda caps: _compact_analyst_payload(ev, extraction, osint, caps))
     _emit(progress_cb, "sintetizando", 1, 1, 74)
-    res = _run_json_task(
-        "analisis_profundo", system, user_text, CampaignAnalysis, session=session,
-        config=config, max_tokens_cap=2000, should_stop=should_stop,
-    )
-    validated = res["validated"]
-    if not isinstance(validated, CampaignAnalysis):
-        raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
+    validated: CampaignAnalysis | None = None
+    res: dict[str, Any] | None = None
+    fallback_reason = ""
+    try:
+        res = _run_json_task(
+            "analisis_profundo", system, user_text, CampaignAnalysis, session=session,
+            config=config, max_tokens_cap=2000, should_stop=should_stop,
+        )
+        validated = res["validated"]
+        if not isinstance(validated, CampaignAnalysis):
+            raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
+    except Exception as exc:  # noqa: BLE001 - reintento compacto y respaldo determinista
+        first_reason = f"{type(exc).__name__}: {exc}"
+        logger.warning("analista %s falló (%s); reintento con contexto compacto", campaign_id, first_reason)
+        _emit(progress_cb, "reintento analista", 1, 1, 80)
+        try:
+            compact_caps = {"ips": 10, "paths": 8, "uas": 8, "timeline": 10,
+                            "history": 8, "indicators": 15, "evidence": 10}
+            compact = _compact_analyst_payload(ev, extraction, osint, compact_caps)
+            compact_text = json.dumps(compact, ensure_ascii=False)
+            if chunker.estimate_tokens(compact_text) > budget:
+                compact_text = _fit_payload(
+                    compact, budget,
+                    lambda caps: _compact_analyst_payload(ev, extraction, osint, caps),
+                )
+            res = _run_json_task(
+                "analisis_profundo", system, compact_text, CampaignAnalysis, session=session,
+                config=config, max_tokens_cap=2000, should_stop=should_stop,
+            )
+            validated = res["validated"]
+            if not isinstance(validated, CampaignAnalysis):
+                raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
+        except Exception as exc2:  # noqa: BLE001
+            fallback_reason = f"{type(exc2).__name__}: {exc2}"
+            if not _has_fallback_material(extraction, osint):
+                raise registry._ai_error(
+                    f"Toda la cadena 'analisis_profundo' falló. Último error: {fallback_reason}"
+                ) from exc2
+            logger.warning("analista %s: informe de respaldo automático (%s)", campaign_id, fallback_reason)
+            _emit(progress_cb, "informe de respaldo", 1, 1, 88)
+            fallback_data = _fallback_analysis_payload(ev, extraction, osint, fallback_reason)
+            validated = CampaignAnalysis.model_validate(fallback_data)
+            res = {"provider": "fallback", "model": "evidencia+agentes", "repair_attempts": 0}
     payload = validated.model_dump()
-    payload["repair_attempts"] = int(res.get("repair_attempts", 0) or 0)
+    payload["repair_attempts"] = int((res or {}).get("repair_attempts", 0) or 0)
+    if getattr(validated, "analysis_fallback", False):
+        payload["analysis_fallback"] = True
+        payload["fallback_reason"] = fallback_reason or getattr(validated, "fallback_reason", "")
     # Añadir cobertura/OSINT de forma determinista si el modelo no lo hizo
     if not payload.get("coverage"):
         payload["coverage"] = ev.get("coverage") or {}

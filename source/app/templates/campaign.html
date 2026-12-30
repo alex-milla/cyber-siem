@@ -186,6 +186,9 @@
   <h2>Análisis IA</h2>
   {% if analysis and payload %}
   <p class="muted small">Proveedor <strong>{{ analysis.provider }}</strong> · modelo <code>{{ analysis.model }}</code> · {{ analysis.created_at|dt }}</p>
+  {% if payload.get('analysis_fallback') %}
+  <div class="alert alert-error small"><strong>Informe generado automáticamente (respaldo).</strong> El agente analista IA no devolvió un JSON válido; este informe se ha construido con la evidencia de logs, extracción y OSINT. Motivo: <code>{{ payload.get('fallback_reason') or '—' }}</code></div>
+  {% endif %}
   {% if payload.get('summary') %}<p class="report-summary"><strong>{{ payload.get('summary') }}</strong></p>{% endif %}
   <dl class="kv">
     <dt>Veredicto</dt><dd><span class="badge verdict-badge">{{ payload.get('verdict', analysis.verdict) }}</span> <span class="muted">(confianza {{ '%.0f'|format((payload.get('confidence', analysis.confidence) or 0) * 100) }}%)</span></dd>

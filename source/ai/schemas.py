@@ -458,6 +458,9 @@ class CampaignAnalysis(BaseModel):
     hunting_ideas: list[str] = Field(default_factory=list)
     osint_status: str = ""
     coverage: dict[str, Any] = Field(default_factory=dict)
+    # Informe de respaldo determinista (v0.0.0.14) si el analista IA no devuelve JSON válido
+    analysis_fallback: bool = False
+    fallback_reason: str = ""
 
     @field_validator("verdict", mode="before")
     @classmethod
@@ -525,6 +528,11 @@ class CampaignAnalysis(BaseModel):
     @classmethod
     def _summary(cls, value: Any) -> str:
         return _as_text(value, 4000)
+
+    @field_validator("fallback_reason", mode="before")
+    @classmethod
+    def _fallback_reason(cls, value: Any) -> str:
+        return _as_text(value, 2000)
 
     @field_validator("indicators", mode="before")
     @classmethod

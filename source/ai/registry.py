@@ -588,11 +588,41 @@ JSON_LIST_WRAP = {
 }
 
 
+SCHEMA_REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
+    "analisis_profundo": ("verdict", "campaign_type", "severity", "narrative", "false_positive_risk"),
+    "chat_campania": ("answer",),
+    "triage_diario": ("priority",),
+}
+SCHEMA_NAMES = {
+    "analisis_profundo": "CampaignAnalysis",
+    "chat_campania": "ChatReply",
+    "triage_diario": "TriageSummary",
+}
+
+
+def _preview(value: Any, limit: int = 200) -> str:
+    return str(value)[:limit].replace("\n", " ")
+
+
+def _missing_required(task: str, data: dict[str, Any]) -> list[str]:
+    required = SCHEMA_REQUIRED_KEYS.get(task) or ()
+    return [key for key in required if key not in data]
+
+
+def _shape_error(task: str, data: Any, detail: str = "") -> ValueError:
+    name = SCHEMA_NAMES.get(task, "objeto")
+    extra = f" {detail}" if detail else ""
+    return ValueError(
+        f"el JSON no tiene forma de {name} (recibido tipo {type(data).__name__}: {_preview(data)!r}).{extra}"
+    )
+
+
 def _unwrap_json_for_schema(task: str, data: Any) -> dict[str, Any]:
     """Normaliza respuestas JSON con forma inesperada de modelos pequeños.
 
-    Acepta: string doblemente codificado, array `[{...}]` (primer objeto útil),
-    array de objetos para tareas de lista (envoltorio) y dict.
+    Acepta: string doblemente codificado, array `[{...}]` (eligiendo un objeto con
+    las claves mínimas de la tarea, no un indicador suelto), array de objetos para
+    tareas de lista (envoltorio) y dict con la forma esperada.
     """
     # JSON dentro de un string (doble codificación)
     for _ in range(2):
@@ -607,23 +637,33 @@ def _unwrap_json_for_schema(task: str, data: Any) -> dict[str, Any]:
         else:
             break
     if isinstance(data, dict):
+        missing = _missing_required(task, data)
+        if missing:
+            raise _shape_error(task, data, f"faltan claves: {', '.join(missing)}.")
         return data
     if isinstance(data, list):
         wrap_key = JSON_LIST_WRAP.get(task)
         if wrap_key:
             return {wrap_key: data}
+        required = SCHEMA_REQUIRED_KEYS.get(task) or ()
         dicts = [item for item in data if isinstance(item, dict)]
         if dicts:
-            # Preferir un objeto que contenga claves esperadas del informe/chat
-            preferred = {"verdict", "campaign_type", "narrative", "indicators", "summary",
-                         "answer", "contradicts_previous", "findings", "status"}
+            # 1) candidato que tenga todas las claves obligatorias de la tarea
             for item in dicts:
-                if preferred & set(item.keys()):
+                if required and not _missing_required(task, item):
                     return item
-            return dicts[0]
-    preview = str(data)[:200].replace("\n", " ")
+            # 2) si la tarea no exige claves, preferir el que tenga claves conocidas
+            if not required:
+                preferred = {"verdict", "campaign_type", "narrative", "summary", "answer", "findings", "status"}
+                for item in dicts:
+                    if preferred & set(item.keys()):
+                        return item
+                return dicts[0]
+        detail = (f"ningún elemento de la lista las tiene todas; faltan claves: {', '.join(required)}."
+                  if required else "lista sin objetos utilizables.")
+        raise _shape_error(task, data, detail)
     raise ValueError(
-        f"el JSON de la respuesta no es un objeto (tipo {type(data).__name__}; inicio: {preview!r})"
+        f"el JSON de la respuesta no es un objeto (tipo {type(data).__name__}; inicio: {_preview(data)!r})"
     )
 
 

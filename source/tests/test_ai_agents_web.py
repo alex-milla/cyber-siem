@@ -148,6 +148,44 @@ def test_render_artefacto_extractor_error_y_osint_skipped(env):
     assert "Cobertura: 0/2 trozos" in html
 
 
+def test_render_informe_fallback_y_warning_en_job(env, monkeypatch):
+    from ai import router as ai_router
+
+    cid = env.campaigns["net"]
+    fallback_payload = {
+        "verdict": "unknown", "confidence": 0.0, "campaign_type": "informe_automatico",
+        "framework_similarity": {}, "mitre_attack": [], "severity": "media",
+        "narrative": "## Resumen\nInforme automático de respaldo.", "recommended_actions": [],
+        "false_positive_risk": "medio", "summary": "Informe automático de respaldo",
+        "indicators": [{"type": "ip", "value": "1.2.3.4", "role": "scanner_ip", "count": 2,
+                        "confidence": 0.8, "source": "logs", "tags": [], "suggested_ioc": True, "notes": ""}],
+        "analysis_fallback": True, "fallback_reason": "ValidationError: el JSON no tiene forma de CampaignAnalysis",
+    }
+
+    def fake_analyze(campaign_id, *, session=None, ch=None, config=None, **kwargs):
+        with Session(env.engine) as s:
+            analysis = AiAnalysis(campaign_id=campaign_id, provider="fallback", model="evidencia+agentes",
+                                  verdict="unknown", confidence=0.0,
+                                  payload=json.dumps(fallback_payload, ensure_ascii=False),
+                                  created_at=utcnow())
+            s.add(analysis); s.commit(); s.refresh(analysis)
+            return analysis
+
+    monkeypatch.setattr(ai_router, "analyze_campaign", fake_analyze)
+    env.login("analyst")
+    r = env.client.post(f"/campaigns/{cid}/analyze")
+    assert r.status_code == 303
+    job = wait_job(env.client, _job_id(r.headers["location"]))
+    assert job["status"] == "done" and job["kind"] == "analyze_campaign"
+    assert job["result"]["analyst_fallback"] is True
+    assert any("respaldo automático" in w for w in job["result"]["warnings"])
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "Informe generado automáticamente (respaldo)" in r.text
+    assert "el JSON no tiene forma de CampaignAnalysis" in r.text
+    assert "Proveedor <strong>fallback</strong>" in r.text
+
+
 # --------------------------------------------------------------------------- jobs de agentes / API
 
 
