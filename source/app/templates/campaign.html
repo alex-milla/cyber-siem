@@ -133,6 +133,55 @@
   </section>
 </div>
 
+<section class="card" id="chat">
+  <h2>Chat de ampliación del análisis</h2>
+  <p class="muted small">Hilo append-only: las respuestas nuevas se añaden al final y nunca modifican el informe ni los mensajes anteriores. Si una respuesta contradice o matiza algo previo, se marca como «Corrección/Matiz».</p>
+  {% if chat_messages %}
+  <div class="chat-thread">
+    {% for m in chat_messages %}
+    <article class="chat-msg chat-{{ m.role }}" id="msg-{{ m.id }}">
+      <header class="chat-meta">
+        <strong>{% if m.role == 'user' %}{{ m.author or 'Analista' }}{% else %}Agente IA{% endif %}</strong>
+        <span class="muted small">{{ m.created_at|dt }}{% if m.role == 'assistant' and m.provider %} · {{ m.provider }}/{{ m.model }}{% endif %}</span>
+      </header>
+      {% if m.role == 'assistant' %}
+        {% if m.meta.get('contradicts_previous') %}
+        <div class="alert alert-error small"><strong>Corrección / matiz{% if m.correction_of %} respecto al mensaje #{{ m.correction_of }}{% endif %}:</strong> {{ m.meta.get('correction_note') or 'Esta respuesta matiza información anterior.' }}</div>
+        {% endif %}
+        <div class="narrative">{{ m.content|md }}</div>
+        {% if m.meta.get('sources') %}
+        <details class="chat-sources"><summary class="small muted">Fuentes ({{ m.meta.get('sources')|length }})</summary>
+          <ul class="plain-list small">{% for s in m.meta.get('sources', []) %}<li>{{ s }}</li>{% endfor %}</ul>
+        </details>
+        {% endif %}
+        <div class="small muted">Logs recuperados: {{ m.meta.get('used_logs', 0) }}{% if m.meta.get('web_search') %} · con búsqueda web{% endif %}</div>
+      {% else %}
+        <div class="chat-user-text">{{ m.content }}</div>
+      {% endif %}
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">Todavía no hay preguntas sobre esta campaña.</p>
+  {% endif %}
+
+  {% if can_edit %}
+  <form method="post" action="/campaigns/{{ campaign.id }}/chat" class="ask-form chat-form">
+    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+    <label>Pregunta al análisis
+      <textarea name="question" rows="2" maxlength="2000" required placeholder="Ej.: ¿Qué user-agents usó 1.2.3.4 y qué paths intentó? ¿Hay indicadores usados en campañas conocidas?"></textarea>
+    </label>
+    <div class="filter-actions ask-actions">
+      <button class="btn btn-primary" type="submit">Preguntar</button>
+      <label class="inline-check"><input type="checkbox" name="use_search" value="1"> usar búsqueda web (si el perfil la soporta)</label>
+      <span class="muted small">Se responde en segundo plano; la página se actualiza al terminar.</span>
+    </div>
+  </form>
+  {% else %}
+  <p class="muted small">Solo administradores y analistas pueden escribir en el chat.</p>
+  {% endif %}
+</section>
+
 <section class="card" id="analisis">
   <h2>Análisis IA</h2>
   {% if analysis and payload %}
@@ -380,54 +429,6 @@
   {% endif %}
 </section>
 
-<section class="card" id="chat">
-  <h2>Chat de ampliación del análisis</h2>
-  <p class="muted small">Hilo append-only: las respuestas nuevas se añaden al final y nunca modifican el informe ni los mensajes anteriores. Si una respuesta contradice o matiza algo previo, se marca como «Corrección/Matiz».</p>
-  {% if chat_messages %}
-  <div class="chat-thread">
-    {% for m in chat_messages %}
-    <article class="chat-msg chat-{{ m.role }}" id="msg-{{ m.id }}">
-      <header class="chat-meta">
-        <strong>{% if m.role == 'user' %}{{ m.author or 'Analista' }}{% else %}Agente IA{% endif %}</strong>
-        <span class="muted small">{{ m.created_at|dt }}{% if m.role == 'assistant' and m.provider %} · {{ m.provider }}/{{ m.model }}{% endif %}</span>
-      </header>
-      {% if m.role == 'assistant' %}
-        {% if m.meta.get('contradicts_previous') %}
-        <div class="alert alert-error small"><strong>Corrección / matiz{% if m.correction_of %} respecto al mensaje #{{ m.correction_of }}{% endif %}:</strong> {{ m.meta.get('correction_note') or 'Esta respuesta matiza información anterior.' }}</div>
-        {% endif %}
-        <div class="narrative">{{ m.content|md }}</div>
-        {% if m.meta.get('sources') %}
-        <details class="chat-sources"><summary class="small muted">Fuentes ({{ m.meta.get('sources')|length }})</summary>
-          <ul class="plain-list small">{% for s in m.meta.get('sources', []) %}<li>{{ s }}</li>{% endfor %}</ul>
-        </details>
-        {% endif %}
-        <div class="small muted">Logs recuperados: {{ m.meta.get('used_logs', 0) }}{% if m.meta.get('web_search') %} · con búsqueda web{% endif %}</div>
-      {% else %}
-        <div class="chat-user-text">{{ m.content }}</div>
-      {% endif %}
-    </article>
-    {% endfor %}
-  </div>
-  {% else %}
-  <p class="muted">Todavía no hay preguntas sobre esta campaña.</p>
-  {% endif %}
-
-  {% if can_edit %}
-  <form method="post" action="/campaigns/{{ campaign.id }}/chat" class="ask-form chat-form">
-    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
-    <label>Pregunta al análisis
-      <textarea name="question" rows="2" maxlength="2000" required placeholder="Ej.: ¿Qué user-agents usó 1.2.3.4 y qué paths intentó? ¿Hay indicadores usados en campañas conocidas?"></textarea>
-    </label>
-    <div class="filter-actions ask-actions">
-      <button class="btn btn-primary" type="submit">Preguntar</button>
-      <label class="inline-check"><input type="checkbox" name="use_search" value="1"> usar búsqueda web (si el perfil la soporta)</label>
-      <span class="muted small">Se responde en segundo plano; la página se actualiza al terminar.</span>
-    </div>
-  </form>
-  {% else %}
-  <p class="muted small">Solo administradores y analistas pueden escribir en el chat.</p>
-  {% endif %}
-</section>
 {% endblock %}
 {% block scripts %}
 <script src="/static/ai_job.js" defer></script>
