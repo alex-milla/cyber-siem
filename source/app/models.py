@@ -216,6 +216,42 @@ class AppSetting(SQLModel, table=True):
     updated_at: datetime | None = None
 
 
+class AccessLog(SQLModel, table=True):
+    """Registro de accesos HTTP a la consola (Admin → Logs)."""
+
+    __tablename__ = "access_log"
+
+    id: int | None = Field(default=None, primary_key=True)
+    created_at: datetime = Field(index=True)
+    method: str = ""
+    path: str = Field(default="", index=True)
+    status_code: int = Field(default=0, index=True)
+    duration_ms: int = 0
+    user_id: int | None = None
+    username: str = Field(default="", index=True)
+    role: str = ""
+    client_ip: str = ""
+    user_agent: str = ""
+
+
+class AppError(SQLModel, table=True):
+    """Errores 5xx y excepciones no controladas de la aplicación."""
+
+    __tablename__ = "app_error"
+
+    id: int | None = Field(default=None, primary_key=True)
+    created_at: datetime = Field(index=True)
+    level: str = "error"
+    method: str = ""
+    path: str = ""
+    status_code: int = 500
+    username: str = ""
+    client_ip: str = ""
+    message: str = ""
+    traceback: str = ""
+    context_json: str = "{}"
+
+
 class PollState(SQLModel, table=True):
     zone_id: str = Field(primary_key=True)
     last_ts: datetime  # aware UTC; hasta dónde se ingirió en la última pasada correcta

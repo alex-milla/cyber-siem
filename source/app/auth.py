@@ -95,12 +95,27 @@ def _decode_user(request: Request, session: Session) -> User | None:
     return session.get(User, uid)
 
 
+def _remember_request_user(request: Request, user: User) -> None:
+    """Guarda el usuario en request.state para el log de accesos (best-effort)."""
+    if user is None:
+        return
+    try:
+        request.state.user_id = user.id
+        request.state.username = user.username
+        request.state.role = user.role
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def optional_user(request: Request, session: Session) -> User | None:
     """Usuario de la sesión o None (para /login)."""
     try:
-        return _decode_user(request, session)
+        user = _decode_user(request, session)
     except RuntimeError:
         return None
+    if user is not None:
+        _remember_request_user(request, user)
+    return user
 
 
 def current_user(request: Request, session: Session = Depends(get_db)) -> User:
@@ -108,6 +123,7 @@ def current_user(request: Request, session: Session = Depends(get_db)) -> User:
     user = _decode_user(request, session)
     if user is None:
         raise _unauthenticated(request)
+    _remember_request_user(request, user)
     return user
 
 

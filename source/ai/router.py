@@ -108,7 +108,7 @@ Reglas:
   como mensaje nuevo sin borrar lo anterior).
 - sources: URLs o referencias internas (ej. "logs ClickHouse", "informe", "OSINT <url>") que respalden la respuesta.
 
-Responde EXCLUSIVAMENTE con JSON válido:
+Responde EXCLUSIVAMENTE con UN único objeto JSON {...} (nunca un array [...]), sin vallas ni texto extra:
 {answer, contradicts_previous: bool, correction_note, sources: [texto]}"""
 
 SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás un JSON con la evidencia
@@ -135,8 +135,8 @@ INFORME COMPLETO y útil para un analista SOC, basado en evidencia:
 12. `limitations`: qué no se puede saber con los logs disponibles (p. ej. method/status/cuerpo ausentes).
 
 Usa `coverage` con la cobertura de eventos/trozos recibida. Si la evidencia es insuficiente, verdict="unknown".
-Responde EXCLUSIVAMENTE con UN objeto JSON válido (sin texto antes/después ni vallas) con todos los campos anteriores
-(los de texto en español). Importante: `framework_similarity` DEBE ser un objeto
+Responde EXCLUSIVAMENTE con UN único objeto JSON {...} (nunca un array [...]), sin texto antes/después ni vallas,
+con todos los campos anteriores (los de texto en español). Importante: `framework_similarity` DEBE ser un objeto
 {"matches": ["nombre"], "evidence": "texto"}, nunca un string suelto."""
 
 TRIAGE_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás el contexto

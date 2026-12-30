@@ -684,6 +684,33 @@ def test_telemetria_registra_repair_attempts(tmp_path, monkeypatch):
         assert logs[1].ok is True and logs[1].repair_attempts == 1
 
 
+def test_transform_desenvuelve_array_y_doble_codificado_para_analisis():
+    valid = {
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan", "framework_similarity": {},
+        "severity": "media", "narrative": "n", "false_positive_risk": "bajo",
+    }
+    # Array con un objeto (Qwen a veces devuelve [{...}])
+    res = registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo",
+                              json.dumps([valid]))
+    assert res["validated"].verdict == "recon"
+    # Array con varios objetos: elige el que tiene claves del informe
+    res2 = registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo",
+                               json.dumps([{"nota": "x"}, valid]))
+    assert res2["validated"].campaign_type == "scan"
+    # JSON doblemente codificado (string que contiene JSON)
+    res3 = registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo",
+                               json.dumps(json.dumps(valid)))
+    assert res3["validated"].verdict == "recon"
+    # Escalar / texto sin forma de objeto: error con tipo y preview
+    with pytest.raises(ValueError) as exc:
+        registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo", '"solo texto"')
+    msg = str(exc.value)
+    assert "no es un objeto" in msg and "tipo str" in msg and "solo texto" in msg
+    # Lista de indicadores directa sigue envolviéndose para extracción
+    with pytest.raises(ValueError):
+        registry._transform("json", {"analisis_profundo": CampaignAnalysis}, "analisis_profundo", "[]")
+
+
 # --------------------------------------------------------------------------- migración 5
 
 
@@ -707,9 +734,9 @@ def test_migracion_5_desde_v4_anade_tablas_columna_e_indice(tmp_path):
                              "VALUES ('otro', 'mistral', 'https://api.mistral.ai/v1', 'm', '2026-12-27 10:00:00', '2026-12-27 10:00:00')")
         conn.exec_driver_sql("PRAGMA user_version = 4")
     applied = migrations.apply_migrations(eng)
-    assert applied == [5, 6] and migrations.schema_version(eng) == 6
+    assert applied == [5, 6, 7] and migrations.schema_version(eng) == 7
     tables = set(inspect(eng).get_table_names())
-    assert {"agent_artifact", "campaign_chat_message"} <= tables
+    assert {"agent_artifact", "campaign_chat_message", "access_log", "app_error"} <= tables
     cols = {c["name"] for c in inspect(eng).get_columns("llm_profile")}
     assert "web_search" in cols and "max_input_tokens" in cols
     with eng.connect() as conn:
@@ -749,7 +776,8 @@ def test_migracion_6_anade_max_input_tokens_y_repair_attempts(tmp_path):
         )
         conn.exec_driver_sql("PRAGMA user_version = 5")
     applied = migrations.apply_migrations(eng)
-    assert applied == [6] and migrations.schema_version(eng) == 6
+    assert applied == [6, 7] and migrations.schema_version(eng) == 7
+    assert {"access_log", "app_error"} <= set(inspect(eng).get_table_names())
     with eng.connect() as conn:
         inputs = dict(conn.exec_driver_sql("SELECT name, max_input_tokens FROM llm_profile").fetchall())
         assert inputs["local"] == 8192 and inputs["cloud"] == 0

@@ -1,0 +1,297 @@
+{% extends "base.html" %}
+{% block title %}Logs{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Logs</h1>
+    <p class="muted">Accesos HTTP, errores de la aplicación y fallos de IA. Mostrando los últimos {{ days }} días · fechas en UTC · no se registran <code>/static</code> ni <code>/healthz</code>.</p>
+  </div>
+</div>
+
+<section class="kpi-grid" aria-label="Resumen de las últimas 24 horas">
+  <div class="card kpi">
+    <span class="kpi-label">Peticiones 24 h</span>
+    <span class="kpi-value">{{ summary.requests|num }}</span>
+  </div>
+  <div class="card kpi kpi-warn">
+    <span class="kpi-label">Errores 4xx 24 h</span>
+    <span class="kpi-value">{{ summary.errors4xx|num }}</span>
+  </div>
+  <div class="card kpi kpi-danger">
+    <span class="kpi-label">Errores 5xx 24 h</span>
+    <span class="kpi-value">{{ summary.errors5xx|num }}</span>
+  </div>
+  <div class="card kpi kpi-danger">
+    <span class="kpi-label">Trabajos IA fallidos 24 h</span>
+    <span class="kpi-value">{{ summary.ai_jobs_failed|num }}</span>
+  </div>
+  <div class="card kpi kpi-warn">
+    <span class="kpi-label">Llamadas IA fallidas 24 h</span>
+    <span class="kpi-value">{{ summary.ai_calls_failed|num }}</span>
+  </div>
+</section>
+
+<div class="tabs" role="tablist" aria-label="Secciones de logs">
+  {% for t in tabs %}
+  <a class="tab {{ 'active' if t.active else '' }}" href="{{ t.url }}">{{ t.label }}</a>
+  {% endfor %}
+</div>
+
+{% if tab == 'access' %}
+<section class="card">
+  <div class="table-meta">
+    <h2>Accesos ({{ total|num }})</h2>
+    <span class="pagination">
+      {% if prev_url %}<a class="btn btn-sm" href="{{ prev_url }}">← Anterior</a>{% endif %}
+      <span class="small muted">página {{ page }} de {{ pages }}</span>
+      {% if next_url %}<a class="btn btn-sm" href="{{ next_url }}">Siguiente →</a>{% endif %}
+    </span>
+  </div>
+  <form method="get" action="/admin/logs" class="filters filters-inline filters-compact">
+    <input type="hidden" name="tab" value="access">
+    <label>Días
+      <select name="range_days">
+        {% for d, text in range_days %}<option value="{{ d }}" {{ 'selected' if d == days }}>{{ text }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Método
+      <select name="method">
+        <option value="">Todos</option>
+        {% for m in ('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD') %}<option value="{{ m }}" {{ 'selected' if method_f == m }}>{{ m }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Estado
+      <select name="status_class">
+        <option value="">Todos</option>
+        {% for v, text in (('2', '2xx'), ('3', '3xx'), ('4', '4xx'), ('5', '5xx')) %}<option value="{{ v }}" {{ 'selected' if status_f == v }}>{{ text }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Usuario
+      <input type="text" name="user" value="{{ user_f }}" maxlength="80" placeholder="admin, analyst…">
+    </label>
+    <label class="grow">Ruta contiene
+      <input type="text" name="q" value="{{ q_f }}" maxlength="200" placeholder="/campaigns, /api/ai…">
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary btn-sm" type="submit">Filtrar</button>
+      <a class="btn btn-sm" href="/admin/logs?tab=access&range_days={{ days }}">Limpiar</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Fecha (UTC)</th><th>Cliente</th><th>Usuario</th><th>Método</th><th>Ruta</th><th>Estado</th><th>ms</th><th>User-Agent</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="mono small nowrap">{{ r.created_at|dt }}</td>
+          <td class="mono small">{{ r.client_ip or '—' }}</td>
+          <td class="small">{% if r.username %}<strong>{{ r.username }}</strong>{% if r.role %} <span class="muted">{{ r.role }}</span>{% endif %}{% else %}<span class="muted">anónimo</span>{% endif %}</td>
+          <td><span class="badge mono">{{ r.method }}</span></td>
+          <td class="mono path" title="{{ r.path }}">{{ r.path }}</td>
+          <td><span class="badge {% if r.status_class == '2' %}sev-baja{% elif r.status_class == '3' %}status-new{% elif r.status_class == '4' %}sev-media{% else %}sev-critica{% endif %}">{{ r.status_code }}</span></td>
+          <td class="mono small">{{ r.duration_ms }}</td>
+          <td class="small ua" title="{{ r.user_agent }}">{{ r.user_agent or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Sin accesos registrados con estos filtros.</p>
+  {% endif %}
+</section>
+
+{% elif tab == 'errors' %}
+<section class="card">
+  <div class="table-meta">
+    <h2>Errores de la aplicación ({{ total|num }})</h2>
+    <span class="pagination">
+      {% if prev_url %}<a class="btn btn-sm" href="{{ prev_url }}">← Anterior</a>{% endif %}
+      <span class="small muted">página {{ page }} de {{ pages }}</span>
+      {% if next_url %}<a class="btn btn-sm" href="{{ next_url }}">Siguiente →</a>{% endif %}
+    </span>
+  </div>
+  <form method="get" action="/admin/logs" class="filters filters-inline filters-compact">
+    <input type="hidden" name="tab" value="errors">
+    <label>Días
+      <select name="range_days">
+        {% for d, text in range_days %}<option value="{{ d }}" {{ 'selected' if d == days }}>{{ text }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Usuario
+      <input type="text" name="user" value="{{ user_f }}" maxlength="80">
+    </label>
+    <label class="grow">Ruta contiene
+      <input type="text" name="q" value="{{ q_f }}" maxlength="200">
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary btn-sm" type="submit">Filtrar</button>
+      <a class="btn btn-sm" href="/admin/logs?tab=errors&range_days={{ days }}">Limpiar</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Fecha (UTC)</th><th>Nivel</th><th>Petición</th><th>Estado</th><th>Usuario</th><th>IP</th><th>Mensaje y detalle</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="mono small nowrap">{{ r.created_at|dt }}</td>
+          <td><span class="badge sev-critica">{{ r.level }}</span></td>
+          <td class="mono small">{{ r.method }} {{ r.path }}</td>
+          <td><span class="badge sev-critica">{{ r.status_code }}</span></td>
+          <td class="small">{{ r.username or '—' }}</td>
+          <td class="mono small">{{ r.client_ip or '—' }}</td>
+          <td class="small">
+            <div>{{ r.message or '—' }}</div>
+            {% if r.traceback or r.context %}
+            <details>
+              <summary class="small muted">Ver traceback / contexto</summary>
+              {% if r.traceback %}<pre class="log">{{ r.traceback }}</pre>{% endif %}
+              {% if r.context %}<pre class="log">{{ r.context }}</pre>{% endif %}
+            </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Sin errores 5xx ni excepciones registradas con estos filtros.</p>
+  {% endif %}
+  <p class="muted small">Los errores 4xx (401/403/404…) no se listan aquí: se consultan en la pestaña <strong>Accesos</strong>.</p>
+</section>
+
+{% elif tab == 'ai_jobs' %}
+<section class="card">
+  <div class="table-meta">
+    <h2>Trabajos IA fallidos ({{ total|num }})</h2>
+    <span class="pagination">
+      {% if prev_url %}<a class="btn btn-sm" href="{{ prev_url }}">← Anterior</a>{% endif %}
+      <span class="small muted">página {{ page }} de {{ pages }}</span>
+      {% if next_url %}<a class="btn btn-sm" href="{{ next_url }}">Siguiente →</a>{% endif %}
+    </span>
+  </div>
+  <form method="get" action="/admin/logs" class="filters filters-inline filters-compact">
+    <input type="hidden" name="tab" value="ai_jobs">
+    <label>Días
+      <select name="range_days">
+        {% for d, text in range_days %}<option value="{{ d }}" {{ 'selected' if d == days }}>{{ text }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Tipo
+      <select name="kind">
+        <option value="">Todos</option>
+        {% for k in job_kinds %}<option value="{{ k }}" {{ 'selected' if kind_f == k }}>{{ k }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Usuario
+      <input type="text" name="user" value="{{ user_f }}" maxlength="80">
+    </label>
+    <label class="grow">Objetivo contiene
+      <input type="text" name="q" value="{{ q_f }}" maxlength="200" placeholder="cmp-… o ask">
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary btn-sm" type="submit">Filtrar</button>
+      <a class="btn btn-sm" href="/admin/logs?tab=ai_jobs&range_days={{ days }}">Limpiar</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Fecha (UTC)</th><th>#</th><th>Tipo</th><th>Estado</th><th>Objetivo</th><th>Usuario</th><th>Fase</th><th>ms</th><th>Error y avisos</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="mono small nowrap">{{ r.created_at|dt }}</td>
+          <td class="mono small">{{ r.id }}</td>
+          <td class="mono small">{{ r.kind }}</td>
+          <td><span class="badge {{ 'sev-critica' if r.status == 'failed' else 'sev-media' }}">{{ r.status }}</span></td>
+          <td class="mono small">{% if r.target_url %}<a href="{{ r.target_url }}">{{ r.target }}</a>{% else %}{{ r.target or '—' }}{% endif %}</td>
+          <td class="small">{{ r.username or '—' }}</td>
+          <td class="small">{{ r.phase }} · {{ r.progress }}%</td>
+          <td class="mono small">{{ r.duration_ms if r.duration_ms is not none else '—' }}</td>
+          <td class="small">
+            <div>{{ (r.error or '—')[:220] }}{% if r.error and r.error|length > 220 %}…{% endif %}</div>
+            {% if r.status in ('failed', 'cancelled') or r.warnings or r.extractor_status or r.osint_status %}
+            <details>
+              <summary class="small muted">Ver error completo / avisos</summary>
+              {% if r.error %}<pre class="log">{{ r.error }}</pre>{% endif %}
+              {% if r.extractor_status or r.osint_status %}<p class="small muted">Extractor: {{ r.extractor_status or '—' }} · OSINT: {{ r.osint_status or '—' }}</p>{% endif %}
+              {% if r.warnings %}<ul class="plain-list small">{% for w in r.warnings %}<li>{{ w }}</li>{% endfor %}</ul>{% endif %}
+            </details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Sin trabajos IA fallidos o cancelados con estos filtros.</p>
+  {% endif %}
+</section>
+
+{% else %}
+<section class="card">
+  <div class="table-meta">
+    <h2>Llamadas IA fallidas ({{ total|num }})</h2>
+    <span class="pagination">
+      {% if prev_url %}<a class="btn btn-sm" href="{{ prev_url }}">← Anterior</a>{% endif %}
+      <span class="small muted">página {{ page }} de {{ pages }}</span>
+      {% if next_url %}<a class="btn btn-sm" href="{{ next_url }}">Siguiente →</a>{% endif %}
+    </span>
+  </div>
+  <form method="get" action="/admin/logs" class="filters filters-inline filters-compact">
+    <input type="hidden" name="tab" value="ai_calls">
+    <label>Días
+      <select name="range_days">
+        {% for d, text in range_days %}<option value="{{ d }}" {{ 'selected' if d == days }}>{{ text }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Tarea
+      <input type="text" name="task" value="{{ task_f }}" maxlength="120" placeholder="analisis_profundo">
+    </label>
+    <label>Perfil
+      <input type="text" name="profile" value="{{ profile_f }}" maxlength="120" placeholder="RX580">
+    </label>
+    <label class="grow">Error contiene
+      <input type="text" name="q" value="{{ q_f }}" maxlength="200" placeholder="JSON, timeout, ValidationError…">
+    </label>
+    <div class="filter-actions">
+      <button class="btn btn-primary btn-sm" type="submit">Filtrar</button>
+      <a class="btn btn-sm" href="/admin/logs?tab=ai_calls&range_days={{ days }}">Limpiar</a>
+    </div>
+  </form>
+  {% if rows %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Fecha (UTC)</th><th>Tarea</th><th>Perfil / modelo</th><th>ms</th><th>tokens est./máx.</th><th>Reint.</th><th>Error</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td class="mono small nowrap">{{ r.created_at|dt }}</td>
+          <td class="mono small">{{ r.task }}</td>
+          <td class="small"><span class="mono">{{ r.profile }}</span><div class="muted mono">{{ r.model }}</div></td>
+          <td class="mono small">{{ r.ms }}</td>
+          <td class="mono small">{{ r.prompt_tokens_est }}/{{ r.max_tokens }}</td>
+          <td class="mono small">{{ r.repair_attempts or 0 }}</td>
+          <td class="small">
+            <div>{{ (r.error or '—')[:240] }}{% if r.error and r.error|length > 240 %}…{% endif %}</div>
+            {% if r.error and r.error|length > 240 %}
+            <details><summary class="small muted">Ver error completo</summary><pre class="log">{{ r.error }}</pre></details>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="empty">Sin llamadas IA fallidas con estos filtros.</p>
+  {% endif %}
+</section>
+{% endif %}
+{% endblock %}

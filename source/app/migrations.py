@@ -21,6 +21,7 @@ Historial:
   5. Agentes/chat: llm_profile.web_search, tablas agent_artifact y campaign_chat_message
   6. Límites locales: llm_profile.max_input_tokens (tope de contexto por llamada de agente) y
      llm_call_log.repair_attempts (telemetría de reintentos de reparación JSON)
+  7. Logs visuales en admin: tablas access_log (accesos HTTP) y app_error (5xx/excepciones)
 """
 from __future__ import annotations
 
@@ -233,6 +234,43 @@ def _m006_profile_limits_and_telemetry(conn: Any) -> None:
             )
 
 
+def _m007_admin_logs(conn: Any) -> None:
+    """Registro visual de accesos y errores de la aplicación en Admin → Logs."""
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS access_log ("
+        "id INTEGER PRIMARY KEY, "
+        "created_at DATETIME NOT NULL, "
+        "method VARCHAR NOT NULL DEFAULT '', "
+        "path VARCHAR NOT NULL DEFAULT '', "
+        "status_code INTEGER NOT NULL DEFAULT 0, "
+        "duration_ms INTEGER NOT NULL DEFAULT 0, "
+        "user_id INTEGER, "
+        "username VARCHAR NOT NULL DEFAULT '', "
+        "role VARCHAR NOT NULL DEFAULT '', "
+        "client_ip VARCHAR NOT NULL DEFAULT '', "
+        "user_agent VARCHAR NOT NULL DEFAULT '')"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_access_log_created_at ON access_log (created_at)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_access_log_status_code ON access_log (status_code)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_access_log_path ON access_log (path)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_access_log_username ON access_log (username)")
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS app_error ("
+        "id INTEGER PRIMARY KEY, "
+        "created_at DATETIME NOT NULL, "
+        "level VARCHAR NOT NULL DEFAULT 'error', "
+        "method VARCHAR NOT NULL DEFAULT '', "
+        "path VARCHAR NOT NULL DEFAULT '', "
+        "status_code INTEGER NOT NULL DEFAULT 500, "
+        "username VARCHAR NOT NULL DEFAULT '', "
+        "client_ip VARCHAR NOT NULL DEFAULT '', "
+        "message VARCHAR NOT NULL DEFAULT '', "
+        "traceback VARCHAR NOT NULL DEFAULT '', "
+        "context_json VARCHAR NOT NULL DEFAULT '{}')"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_error_created_at ON app_error (created_at)")
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
@@ -241,6 +279,7 @@ MIGRATIONS: list[tuple[int, Migration]] = [
     (4, _m004_app_settings),
     (5, _m005_agents_chat),
     (6, _m006_profile_limits_and_telemetry),
+    (7, _m007_admin_logs),
 ]
 
 

@@ -33,7 +33,7 @@ def test_sidebar_y_grupos_por_rol(env):
     assert 'data-nav-group="operacion"' in html and 'data-nav-group="operacion" data-collapsible' not in html
     # Todos los enlaces del admin en la barra lateral
     for href in ("/", "/events", "/campaigns", "/reports", "/consultas", "/iocs",
-                 "/admin/users", "/admin/ai", "/admin/settings", "/admin/system", "/admin/updates"):
+                 "/admin/users", "/admin/ai", "/admin/settings", "/admin/logs", "/admin/system", "/admin/updates"):
         assert f'href="{href}"' in html
     assert html.count('href="/admin/ai"') == 1  # solo en la navegación, no duplicado en topbar
     # Activo + aria-current en Dashboard

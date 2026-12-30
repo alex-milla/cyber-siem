@@ -588,19 +588,52 @@ JSON_LIST_WRAP = {
 }
 
 
+def _unwrap_json_for_schema(task: str, data: Any) -> dict[str, Any]:
+    """Normaliza respuestas JSON con forma inesperada de modelos pequeños.
+
+    Acepta: string doblemente codificado, array `[{...}]` (primer objeto útil),
+    array de objetos para tareas de lista (envoltorio) y dict.
+    """
+    # JSON dentro de un string (doble codificación)
+    for _ in range(2):
+        if isinstance(data, str):
+            text = data.strip()
+            if not text or text[0] not in "[{\"":
+                break
+            try:
+                data = json.loads(text)
+            except ValueError:
+                break
+        else:
+            break
+    if isinstance(data, dict):
+        return data
+    if isinstance(data, list):
+        wrap_key = JSON_LIST_WRAP.get(task)
+        if wrap_key:
+            return {wrap_key: data}
+        dicts = [item for item in data if isinstance(item, dict)]
+        if dicts:
+            # Preferir un objeto que contenga claves esperadas del informe/chat
+            preferred = {"verdict", "campaign_type", "narrative", "indicators", "summary",
+                         "answer", "contradicts_previous", "findings", "status"}
+            for item in dicts:
+                if preferred & set(item.keys()):
+                    return item
+            return dicts[0]
+    preview = str(data)[:200].replace("\n", " ")
+    raise ValueError(
+        f"el JSON de la respuesta no es un objeto (tipo {type(data).__name__}; inicio: {preview!r})"
+    )
+
+
 def _transform(mode: str, validators: dict[str, type] | None, task: str, raw: str) -> dict[str, Any]:
     if mode == "json":
         schema = (validators or {}).get(task)
         if schema is None:
             raise _ai_error(f"Sin esquema de validación para la tarea: {task}")
         data = extract_json_block(raw)
-        if isinstance(data, list):
-            # Algunos modelos devuelven directamente la lista de indicadores/hallazgos
-            wrap_key = JSON_LIST_WRAP.get(task)
-            if wrap_key:
-                data = {wrap_key: data}
-        if not isinstance(data, dict):
-            raise ValueError("el JSON de la respuesta no es un objeto")
+        data = _unwrap_json_for_schema(task, data)
         return {"validated": schema.model_validate(data)}
     return {"text": _clean_text(raw)}
 
@@ -676,7 +709,8 @@ def _call_chain_once(
                     str(fit["system"]).rstrip()
                     + "\n\nCORRECCIÓN OBLIGATORIA: la respuesta anterior no cumplió el formato JSON esperado "
                     + f"({type(exc).__name__}: {str(exc)[:300]}). "
-                    + "Devuelve EXCLUSIVAMENTE un objeto JSON válido con el esquema pedido, sin texto adicional ni vallas de código."
+                    + "Devuelve EXCLUSIVAMENTE un único objeto JSON {...} (nunca un array [...]), "
+                    + "con el esquema pedido, sin texto adicional ni vallas de código."
                 ).strip()
                 retry_cap = int(min(int(profile.max_tokens or cap), max(int(cap), int(cap * 1.5))))
                 fit2 = window_fit(repair_system, fit["user"], retry_cap, window)
