@@ -268,6 +268,63 @@ def test_chat_post_encola_job_append_only_permisos_y_api(env, monkeypatch):
     assert env.client.post(f"/api/ai/campaigns/{cid}/chat", json={"question": "hola"}).status_code == 403
 
 
+def test_admin_json_test_y_max_input_tokens(env, monkeypatch):
+    from ai import registry
+    from app.models import LlmCallLog, LlmProfile
+
+    with Session(env.engine) as s:
+        s.add(LlmCallLog(task="analisis_profundo", profile="perfil-json", provider="custom",
+                         model="unsloth/Qwen3.5-9B-GGUF", ms=850, prompt_tokens_est=420,
+                         max_tokens=512, repair_attempts=1, ok=True, created_at=utcnow()))
+        s.commit()
+    env.login("admin")
+    r = env.client.get("/admin/ai")
+    assert r.status_code == 200
+    html = r.text
+    assert "Probar extracción JSON" in html and "max_input_tokens" in html
+    assert "Reint." in html
+    with Session(env.engine) as s:
+        profile = registry.save_profile(
+            s, name="perfil-json", provider="custom", api_url="http://10.0.0.198:8888/v1",
+            model="unsloth/Qwen3.5-9B-GGUF", max_input_tokens=4096, web_search=True,
+        )
+        pid = int(profile.id)
+    r = env.client.get("/admin/ai")
+    assert r.status_code == 200
+    html = r.text
+    assert f'action="/admin/ai/profiles/{pid}/json-test"' in html
+
+    monkeypatch.setattr(registry, "test_profile_extraction", lambda p: {
+        "ok": True, "profile": p.name, "model": p.model, "ms": 850, "indicators": 2,
+        "prompt_tokens_est": 420, "max_tokens": 512,
+        "detail": "JSON válido en 850 ms · 2 indicadores extraídos",
+        "response_preview": '{"summary": "ok"}',
+    })
+    r = env.client.post(f"/admin/ai/profiles/{pid}/json-test")
+    assert r.status_code == 200
+    assert "Prueba de extracción JSON" in r.text and "JSON válido en 850 ms" in r.text
+    assert "420" in r.text and "850 ms" in r.text
+
+    # Guardar perfil con max_input_tokens desde el formulario
+    data = {
+        "id": str(pid), "name": "perfil-json", "provider": "custom",
+        "api_url": "http://10.0.0.198:8888/v1", "model": "unsloth/Qwen3.5-9B-GGUF",
+        "api_key": "", "api_key_env": "", "max_tokens": "2048", "context_tokens": "16384",
+        "max_input_tokens": "6144", "timeout": "300", "web_search": "1",
+    }
+    r = env.client.post("/admin/ai/profiles/save", data=data)
+    assert r.status_code == 303
+    with Session(env.engine) as s:
+        saved = s.get(LlmProfile, pid)
+        assert saved.max_input_tokens == 6144 and saved.timeout == 300 and saved.web_search is True
+    bad = {**data, "max_input_tokens": "-5"}
+    assert env.client.post("/admin/ai/profiles/save", data=bad).status_code == 400
+
+    # Solo admin
+    env.login("analyst")
+    assert env.client.post(f"/admin/ai/profiles/{pid}/json-test").status_code == 403
+
+
 # --------------------------------------------------------------------------- guardado manual de IoC
 
 

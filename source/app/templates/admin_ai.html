@@ -23,6 +23,19 @@
 </section>
 {% endif %}
 
+{% if json_test_result %}
+<section class="card">
+  <h2>Prueba de extracción JSON · {{ json_test_result.profile }}</h2>
+  {% if json_test_result.ok %}
+  <p class="alert alert-ok">{{ json_test_result.detail }}</p>
+  {% else %}
+  <p class="alert alert-error">{{ json_test_result.detail }}</p>
+  {% endif %}
+  <p class="muted small">Modelo <code>{{ json_test_result.model }}</code> · {{ json_test_result.ms }} ms · prompt ≈{{ json_test_result.prompt_tokens_est }} tokens · salida máx. {{ json_test_result.max_tokens }} tokens · {{ json_test_result.indicators }} indicadores.</p>
+  {% if json_test_result.response_preview %}<pre class="log">{{ json_test_result.response_preview }}</pre>{% endif %}
+</section>
+{% endif %}
+
 {% if models_result %}
 <section class="card">
   <h2>Modelos disponibles ({{ models_result.models|length }})</h2>
@@ -48,7 +61,7 @@
   {% if profiles %}
   <div class="table-wrap">
     <table class="data">
-      <thead><tr><th>Nombre</th><th>Proveedor</th><th>Base URL</th><th>Modelo</th><th>Ventana</th><th>max_tokens</th><th>Timeout</th><th>Web search</th><th>Clave</th><th>Acciones</th></tr></thead>
+      <thead><tr><th>Nombre</th><th>Proveedor</th><th>Base URL</th><th>Modelo</th><th>Ventana</th><th>Máx. entrada</th><th>max_tokens</th><th>Timeout</th><th>Web search</th><th>Clave</th><th>Acciones</th></tr></thead>
       <tbody>
         {% for p in profiles %}
         <tr>
@@ -57,6 +70,7 @@
           <td class="mono small">{{ p.api_url or '—' }}</td>
           <td class="mono small">{{ p.model or '—' }}</td>
           <td class="mono small">{% if p.context_tokens %}{{ p.context_tokens }}{% else %}auto{% endif %}</td>
+          <td class="mono small">{% if p.max_input_tokens %}{{ p.max_input_tokens }}{% else %}auto{% endif %}</td>
           <td class="mono small">{{ p.max_tokens }}</td>
           <td class="mono small">{{ p.timeout }} s</td>
           <td class="small">{% if p.web_search %}<span class="badge status-new">web_search</span>{% else %}<span class="muted">—</span>{% endif %}</td>
@@ -68,6 +82,7 @@
           <td class="nowrap backup-actions">
             <a class="btn btn-sm" href="/admin/ai?edit={{ p.id }}">Editar</a>
             <form method="post" action="/admin/ai/profiles/{{ p.id }}/test" class="inline-form"><button class="btn btn-sm" type="submit">Probar</button></form>
+            <form method="post" action="/admin/ai/profiles/{{ p.id }}/json-test" class="inline-form"><button class="btn btn-sm" type="submit" title="Prueba con un trozo sintético y el esquema real del extractor">Probar extracción JSON</button></form>
             <form method="post" action="/admin/ai/profiles/{{ p.id }}/models" class="inline-form"><button class="btn btn-sm" type="submit">Listar modelos</button></form>
             <form method="post" action="/admin/ai/profiles/{{ p.id }}/detect" class="inline-form"><button class="btn btn-sm" type="submit">Detectar ventana</button></form>
             {% if not p.is_default %}
@@ -117,6 +132,9 @@
     <label>context_tokens (0 = autodetectar)
       <input type="number" name="context_tokens" value="{{ edit_profile.context_tokens if edit_profile else 0 }}" min="0" max="2000000">
     </label>
+    <label>max_input_tokens (tope de contexto para agentes; 0 = ventana del modelo)
+      <input type="number" name="max_input_tokens" value="{{ edit_profile.max_input_tokens if edit_profile else 8192 }}" min="0" max="2000000">
+    </label>
     <label>Timeout (s)
       <input type="number" name="timeout" value="{{ edit_profile.timeout if edit_profile else 120 }}" min="5" max="3600">
     </label>
@@ -130,7 +148,7 @@
       {% if edit_profile %}<a class="btn" href="/admin/ai">Cancelar</a>{% endif %}
     </div>
   </form>
-  <p class="muted small">«Probar» hace un ping corto (16 tokens, 20 s). «Listar modelos» consulta <code>/v1/models</code> o <code>/api/tags</code> y permite aplicar el elegido. «Detectar ventana» usa <code>/props</code> en servidores locales (Unsloth/llama.cpp); si no se detecta, indica <code>context_tokens</code> a mano (para locales sin ventana conocida se usa un valor conservador de 8192 tokens). «Búsqueda web» envía <code>enable_tools</code>, <code>enabled_tools: ["web_search"]</code> y <code>permission_mode: "off"</code> solo a ese perfil local; requiere un token de Unsloth con permiso para ejecutar herramientas.</p>
+  <p class="muted small">«Probar» hace un ping corto (16 tokens, 20 s). «Probar extracción JSON» envía un trozo sintético con el esquema real del extractor y muestra ms, tokens e indicadores (útil para comparar modelos locales). «Listar modelos» consulta <code>/v1/models</code> o <code>/api/tags</code> y permite aplicar el elegido. «Detectar ventana» usa <code>/props</code> en servidores locales (Unsloth/llama.cpp); si no se detecta, indica <code>context_tokens</code> a mano (para locales sin ventana conocida se usa un valor conservador de 8192 tokens). «max_input_tokens» limita el contexto total por llamada de agente (el extractor trocea según ese tope; 4096–8192 recomendado en GPU con poca VRAM, 0 = ventana completa). «Búsqueda web» envía <code>enable_tools</code>, <code>enabled_tools: ["web_search"]</code> y <code>permission_mode: "off"</code> solo a ese perfil local; requiere un token de Unsloth con permiso para ejecutar herramientas.</p>
 </section>
 
 <section class="card">
@@ -194,7 +212,7 @@
     {% if calls %}
     <div class="table-wrap">
       <table class="data">
-        <thead><tr><th>Fecha (UTC)</th><th>Tarea</th><th>Perfil / modelo</th><th>ms</th><th>tokens est.</th><th>OK</th><th>Error</th></tr></thead>
+        <thead><tr><th>Fecha (UTC)</th><th>Tarea</th><th>Perfil / modelo</th><th>ms</th><th>tokens est.</th><th>Reint.</th><th>OK</th><th>Error</th></tr></thead>
         <tbody>
           {% for c in calls %}
           <tr>
@@ -203,6 +221,7 @@
             <td class="small"><span class="mono">{{ c.profile }}</span><div class="muted mono">{{ c.model }}</div></td>
             <td class="mono small">{{ c.ms }}</td>
             <td class="mono small">{{ c.prompt_tokens_est }}/{{ c.max_tokens }}</td>
+            <td class="mono small">{{ c.repair_attempts or 0 }}</td>
             <td>{% if c.ok %}<span class="badge sev-baja">ok</span>{% else %}<span class="badge sev-critica">error</span>{% endif %}</td>
             <td class="small muted">{{ (c.error or '')[:100] }}</td>
           </tr>

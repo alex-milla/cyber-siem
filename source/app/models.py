@@ -132,6 +132,7 @@ class LlmProfile(SQLModel, table=True):
     model: str = ""
     max_tokens: int = 2048
     context_tokens: int = 0  # 0 = autodetectar (/props o ventana conocida)
+    max_input_tokens: int = 0  # 0 = usar la ventana del modelo; tope efectivo por llamada de agente
     timeout: int = 120
     is_default: bool = False
     web_search: bool = False  # herramientas de servidor Unsloth (web_search) para este perfil
@@ -199,6 +200,7 @@ class LlmCallLog(SQLModel, table=True):
     ms: int = 0
     prompt_tokens_est: int = 0
     max_tokens: int = 0
+    repair_attempts: int = 0
     ok: bool = False
     error: str | None = None
     created_at: datetime

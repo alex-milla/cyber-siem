@@ -67,6 +67,7 @@ def _page(
     probe_result: dict[str, Any] | None = None,
     models_result: dict[str, Any] | None = None,
     models_profile_id: int | None = None,
+    json_test_result: dict[str, Any] | None = None,
     status_code: int = 200,
 ):
     profiles = registry.list_profiles(session)
@@ -93,6 +94,7 @@ def _page(
             "probe_result": probe_result,
             "models_result": models_result,
             "models_profile_id": models_profile_id,
+            "json_test_result": json_test_result,
             "has_master_key": bool(secret and secret != "change_me"),
         },
         status_code=status_code,
@@ -132,6 +134,7 @@ def admin_ai_profile_save(
     api_key_env: str = Form(""),
     max_tokens: str = Form("2048"),
     context_tokens: str = Form("0"),
+    max_input_tokens: str = Form("0"),
     timeout: str = Form("120"),
     is_default: str = Form(""),
     web_search: str = Form(""),
@@ -141,6 +144,7 @@ def admin_ai_profile_save(
 ):
     profile_id = _int(id)
     raw_max, raw_ctx, raw_timeout = _int(max_tokens), _int(context_tokens), _int(timeout)
+    raw_max_input = _int(max_input_tokens)
     try:
         profile = registry.save_profile(
             session,
@@ -153,6 +157,7 @@ def admin_ai_profile_save(
             api_key_env=api_key_env,
             max_tokens=2048 if raw_max is None else raw_max,
             context_tokens=0 if raw_ctx is None else raw_ctx,
+            max_input_tokens=0 if raw_max_input is None else raw_max_input,
             timeout=120 if raw_timeout is None else raw_timeout,
             is_default=bool(is_default),
             web_search=bool(web_search),
@@ -211,6 +216,21 @@ def admin_ai_profile_test(
     except Exception as exc:  # noqa: BLE001
         probe = {"ok": False, "profile": profile.name, "detail": f"{type(exc).__name__}: {exc}"}
     return _page(request, session, user, probe_result=probe)
+
+
+@router.post("/admin/ai/profiles/{profile_id}/json-test")
+def admin_ai_profile_json_test(
+    profile_id: int,
+    request: Request,
+    user: User = Depends(require_role("admin")),
+    session: Session = Depends(get_db),
+):
+    """Prueba el perfil con un trozo sintético y el esquema real del extractor."""
+    profile = registry.get_profile(session, profile_id)
+    if profile is None:
+        raise HTTPException(status_code=404, detail="Perfil no encontrado")
+    result = registry.test_profile_extraction(profile)
+    return _page(request, session, user, json_test_result=result)
 
 
 @router.post("/admin/ai/profiles/{profile_id}/models")

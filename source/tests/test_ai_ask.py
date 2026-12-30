@@ -369,8 +369,8 @@ def test_migracion_2_sobre_bd_en_version_1(tmp_path):
     assert "aiquery" not in set(__import__("sqlalchemy").inspect(eng).get_table_names())
 
     applied = migrations.apply_migrations(eng)
-    assert applied == [2, 3, 4, 5]
-    assert migrations.schema_version(eng) == 5
+    assert applied == [2, 3, 4, 5, 6]
+    assert migrations.schema_version(eng) == 6
     cols = {c["name"] for c in __import__("sqlalchemy").inspect(eng).get_columns("campaign")}
     assert {"triage_priority", "triage_one_liner", "triaged_at"} <= cols
     assert "aiquery" in set(__import__("sqlalchemy").inspect(eng).get_table_names())

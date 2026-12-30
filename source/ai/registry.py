@@ -177,6 +177,9 @@ def seed_from_yaml_if_empty(session: Any) -> bool:
             model=model,
             max_tokens=2048,
             context_tokens=0,
+            max_input_tokens=int(pcfg.get("max_input_tokens") or (
+                8192 if str(pcfg.get("privacy") or "").lower() == "local" else 0
+            )),
             timeout=int(pcfg.get("timeout") or 300),
             is_default=not profiles,
             web_search=bool(pcfg.get("web_search")) or "unsloth" in pname.lower(),
@@ -274,6 +277,7 @@ def save_profile(
     api_key_env: str = "",
     max_tokens: int = 2048,
     context_tokens: int = 0,
+    max_input_tokens: int = 0,
     timeout: int = 120,
     is_default: bool = False,
     web_search: bool = False,
@@ -293,13 +297,16 @@ def save_profile(
     try:
         max_tokens = int(max_tokens)
         context_tokens = int(context_tokens)
+        max_input_tokens = int(max_input_tokens)
         timeout = int(timeout)
     except (TypeError, ValueError):
-        raise ConfigError("max_tokens, context_tokens y timeout deben ser enteros.")
+        raise ConfigError("max_tokens, context_tokens, max_input_tokens y timeout deben ser enteros.")
     if not (1 <= max_tokens <= 32768):
         raise ConfigError("max_tokens debe estar entre 1 y 32768.")
     if not (0 <= context_tokens <= 2_000_000):
         raise ConfigError("context_tokens debe estar entre 0 (auto) y 2.000.000.")
+    if not (0 <= max_input_tokens <= 2_000_000):
+        raise ConfigError("max_input_tokens debe estar entre 0 (auto) y 2.000.000.")
     if not (5 <= timeout <= 3600):
         raise ConfigError("timeout debe estar entre 5 y 3600 segundos.")
     if provider != "azure" and not model:
@@ -320,6 +327,7 @@ def save_profile(
     profile.api_key_env = api_key_env
     profile.max_tokens = max_tokens
     profile.context_tokens = context_tokens
+    profile.max_input_tokens = max_input_tokens
     profile.timeout = timeout
     profile.web_search = bool(web_search)
     profile.updated_at = now
@@ -536,13 +544,15 @@ def llm_lock(session: Any, owner: str, task_name: str, *, ttl: float = 1800.0, w
 
 
 def log_call(session: Any, *, task: str, profile: str, provider: str, model: str, ms: int,
-             prompt_tokens_est: int, max_tokens: int, ok: bool, error: str | None) -> None:
+             prompt_tokens_est: int, max_tokens: int, ok: bool, error: str | None,
+             repair_attempts: int = 0) -> None:
     from app.models import LlmCallLog
 
     try:
         session.add(LlmCallLog(
             task=task, profile=profile[:120], provider=provider[:40], model=model[:200], ms=int(ms),
             prompt_tokens_est=int(prompt_tokens_est), max_tokens=int(max_tokens), ok=bool(ok),
+            repair_attempts=int(repair_attempts or 0),
             error=(error[:500] if error else None), created_at=utcnow(),
         ))
         session.commit()
@@ -658,6 +668,7 @@ def _call_chain_once(
                     ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
                     max_tokens=fit["max_tokens"], ok=False,
                     error=f"reparación: {type(exc).__name__}: {exc}"[:500],
+                    repair_attempts=0,
                 )
                 logged_attempt = True
                 logger.info("IA tarea=%s: respuesta JSON inválida en %s (%s); reintento reparador", task, profile.name, exc)
@@ -681,6 +692,7 @@ def _call_chain_once(
                         ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit2["prompt_tokens"],
                         max_tokens=fit2["max_tokens"], ok=False,
                         error=f"reparación falló: {type(exc2).__name__}: {exc2}"[:500],
+                        repair_attempts=1,
                     )
                     raise exc2 from exc
                 final_fit = fit2
@@ -689,6 +701,7 @@ def _call_chain_once(
                 session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
                 ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=final_fit["prompt_tokens"],
                 max_tokens=final_fit["max_tokens"], ok=True, error=None,
+                repair_attempts=1 if repair_attempted else 0,
             )
             tools_used = bool(cfg.get("server_tools"))
             return {
@@ -708,6 +721,7 @@ def _call_chain_once(
                     session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
                     ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
                     max_tokens=fit["max_tokens"], ok=False, error=f"{type(exc).__name__}: {exc}",
+                    repair_attempts=1 if repair_attempted else 0,
                 )
             if on_profile_error is not None:
                 try:
@@ -906,3 +920,55 @@ def detect_context_for_profile(profile: Any) -> int:
     cfg = build_provider_cfg(profile, think=False)
     cfg["context_tokens"] = 0
     return detect_provider_context(cfg, timeout=4.0)
+
+
+def test_profile_extraction(profile: Any) -> dict[str, Any]:
+    """Prueba rápida de extracción JSON con un trozo sintético (sin tocar campañas).
+
+    Devuelve {ok, profile, model, ms, indicators, prompt_tokens_est, max_tokens, detail, response_preview}.
+    """
+    from ai import router as ai_router
+    from ai.schemas import ChunkExtraction
+
+    cap = min(int(profile.max_tokens or 2048), 512)
+    cfg = build_provider_cfg(profile, think=False, max_tokens=cap)
+    window = profile_window_tokens(profile, cfg)
+    sample = {
+        "kind": "events",
+        "meta": {"campaign_id": "test-json", "zone": "example.test", "events_total": 1,
+                 "sample_strategy": "prueba sintética"},
+        "events": [{
+            "datetime": "2026-12-29T10:00:00+00:00", "ip": "203.0.113.10", "asn": 64500,
+            "asn_name": "EXAMPLE", "country": "NL", "path": "/wp-config.php.bak",
+            "user_agent": "Mozilla/5.0 (X11; Linux x86_64)", "action": "block", "rule_id": "test",
+        }],
+    }
+    user = json.dumps(sample, ensure_ascii=False)
+    fit = window_fit(ai_router.EXTRACT_SYSTEM_PROMPT, user, cap, window)
+    cfg["max_tokens"] = fit["max_tokens"]
+    t0 = time.monotonic()
+    try:
+        provider = AiProvider(profile.name, cfg)
+        raw = provider.chat(fit["system"], fit["user"], profile.model, 0.1, json_mode=True)
+        ms = int((time.monotonic() - t0) * 1000)
+        data = extract_json_block(raw)
+        if isinstance(data, list):
+            data = {"indicators": data}
+        if not isinstance(data, dict):
+            raise ValueError("el JSON de la respuesta no es un objeto")
+        validated = ChunkExtraction.model_validate(data)
+        return {
+            "ok": True, "profile": profile.name, "model": profile.model, "ms": ms,
+            "indicators": len(validated.indicators),
+            "prompt_tokens_est": fit["prompt_tokens"], "max_tokens": fit["max_tokens"],
+            "detail": f"JSON válido en {ms} ms · {len(validated.indicators)} indicadores extraídos",
+            "response_preview": raw[:300],
+        }
+    except Exception as exc:  # noqa: BLE001
+        ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": False, "profile": profile.name, "model": profile.model, "ms": ms,
+            "indicators": 0, "prompt_tokens_est": fit["prompt_tokens"], "max_tokens": fit["max_tokens"],
+            "detail": f"{type(exc).__name__}: {exc}",
+            "response_preview": "",
+        }

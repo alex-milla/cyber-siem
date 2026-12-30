@@ -19,6 +19,8 @@ Historial:
   3. Tablas llm_profile, llm_task, llm_job, llm_lock, llm_call_log (config IA en BD)
   4. Tabla app_setting (ajustes editables desde Admin → Ajustes)
   5. Agentes/chat: llm_profile.web_search, tablas agent_artifact y campaign_chat_message
+  6. Límites locales: llm_profile.max_input_tokens (tope de contexto por llamada de agente) y
+     llm_call_log.repair_attempts (telemetría de reintentos de reparación JSON)
 """
 from __future__ import annotations
 
@@ -201,6 +203,36 @@ def _m005_agents_chat(conn: Any) -> None:
     conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_campaign_chat_message_campaign_id ON campaign_chat_message (campaign_id)")
 
 
+def _table_exists(conn: Any, table: str) -> bool:
+    row = conn.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).first()
+    return row is not None
+
+
+def _m006_profile_limits_and_telemetry(conn: Any) -> None:
+    """Tope de contexto por llamada para agentes y telemetría de reparación JSON."""
+    if not _table_exists(conn, "llm_profile"):
+        return
+    cols = _columns(conn, "llm_profile")
+    if "max_input_tokens" not in cols:
+        conn.exec_driver_sql(
+            "ALTER TABLE llm_profile ADD COLUMN max_input_tokens INTEGER NOT NULL DEFAULT 0"
+        )
+    # En perfiles locales existentes, tope conservador de 8192 tokens por llamada de agente
+    # (se puede cambiar desde Admin → IA / APIs; 0 = usar la ventana completa).
+    conn.exec_driver_sql(
+        "UPDATE llm_profile SET max_input_tokens = 8192 WHERE max_input_tokens = 0 AND ("
+        "lower(provider) IN ('custom', 'ollama') OR lower(provider) LIKE '%ollama%')"
+    )
+    if _table_exists(conn, "llm_call_log"):
+        log_cols = _columns(conn, "llm_call_log")
+        if "repair_attempts" not in log_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE llm_call_log ADD COLUMN repair_attempts INTEGER NOT NULL DEFAULT 0"
+            )
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
@@ -208,6 +240,7 @@ MIGRATIONS: list[tuple[int, Migration]] = [
     (3, _m003_llm_config),
     (4, _m004_app_settings),
     (5, _m005_agents_chat),
+    (6, _m006_profile_limits_and_telemetry),
 ]
 
 

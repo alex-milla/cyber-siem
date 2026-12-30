@@ -214,7 +214,7 @@ def test_extractor_trocea_por_ventana_fusiona_y_guarda_artefacto(tmp_path, monke
 
     monkeypatch.setattr(ai_router, "run_task", fake_run_task)
     with Session(eng) as s:
-        budget = agents._task_input_budget(s, "extraccion_indicadores", ai_router.EXTRACT_SYSTEM_PROMPT, 900)
+        budget = agents._task_input_budget(s, "extraccion_indicadores", ai_router.EXTRACT_SYSTEM_PROMPT, 512)
         art = agents.run_extractor(
             "cmp-1", session=s, ch=ch,
             progress_cb=lambda **kw: progress.append((kw.get("phase"), kw.get("done"), kw.get("total"))),
@@ -589,6 +589,101 @@ def test_pipeline_extractor_falla_guarda_error_y_osint_skipped_con_motivo(tmp_pa
         assert json.loads(agents.latest_artifact(s, "cmp-1", "extractor_indicadores").payload)["status"] == "error"
 
 
+def test_timeout_da_mensaje_accionable_sin_reintento():
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = AiProvider("RX580", {
+        "provider": "custom", "base_url": "http://10.0.0.198:8888/v1",
+        "model": "unsloth/Qwen3.5-9B-GGUF", "api_key": "", "think": False,
+        "max_tokens": 512, "timeout": 120, "retry_delay": 0,
+    }, http_client=client)
+    with pytest.raises(ProviderError) as exc:
+        provider.chat("sys", "user", "unsloth/Qwen3.5-9B-GGUF", 0.1, json_mode=True)
+    msg = str(exc.value)
+    assert "superó el timeout de 120 s" in msg and "ReadTimeout" in msg
+    assert "Reduce max_tokens" in msg and "max_input_tokens" in msg and "think" in msg
+    assert calls["n"] == 1  # un timeout no reintenta
+
+
+def test_max_input_tokens_limita_el_presupuesto_de_entrada(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=16384, web_search=True)
+    with Session(eng) as s:
+        profile = s.exec(select(LlmProfile)).first()
+        profile.max_input_tokens = 2500
+        s.add(profile); s.commit()
+        capped = agents._task_input_budget(s, "extraccion_indicadores", ai_router.EXTRACT_SYSTEM_PROMPT, 512)
+        expected = chunker.input_budget(2500, ai_router.EXTRACT_SYSTEM_PROMPT, 512)
+        assert capped == expected and capped < chunker.input_budget(16384, ai_router.EXTRACT_SYSTEM_PROMPT, 512)
+        profile.max_input_tokens = 0
+        s.add(profile); s.commit()
+        uncapped = agents._task_input_budget(s, "extraccion_indicadores", ai_router.EXTRACT_SYSTEM_PROMPT, 512)
+        assert uncapped == chunker.input_budget(16384, ai_router.EXTRACT_SYSTEM_PROMPT, 512)
+        # save_profile valida el nuevo campo
+        p2 = registry.save_profile(
+            s, name="con-tope", provider="custom", api_url="http://10.0.0.9:8080/v1",
+            model="m", max_input_tokens=4096,
+        )
+        assert p2.max_input_tokens == 4096
+        with pytest.raises(registry.ConfigError, match="max_input_tokens"):
+            registry.save_profile(s, name="malo", provider="custom", api_url="http://h", model="m", max_input_tokens=-1)
+
+
+def test_test_profile_extraction_ok_y_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path)
+    with Session(eng) as s:
+        profile = s.exec(select(LlmProfile)).first()
+
+        class FakeOk:
+            def __init__(self, name, cfg): pass
+            def chat(self, system, user, model, temperature, json_mode=True):
+                return '{"summary": "ok", "indicators": [{"type": "path", "value": "/wp-config.php.bak"}]}'
+
+        monkeypatch.setattr(registry, "AiProvider", FakeOk)
+        res = registry.test_profile_extraction(profile)
+        assert res["ok"] is True and res["indicators"] == 1 and "JSON válido" in res["detail"]
+        assert res["max_tokens"] <= 512 and res["ms"] >= 0
+
+        class FakeTimeout:
+            def __init__(self, name, cfg): pass
+            def chat(self, *a, **k):
+                raise ProviderError("El modelo en unsloth superó el timeout de 120 s (ReadTimeout)")
+
+        monkeypatch.setattr(registry, "AiProvider", FakeTimeout)
+        bad = registry.test_profile_extraction(profile)
+        assert bad["ok"] is False and "timeout" in bad["detail"].lower() and bad["indicators"] == 0
+
+
+def test_telemetria_registra_repair_attempts(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    valid = CampaignAnalysis.model_validate({
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan", "framework_similarity": "x",
+        "severity": "media", "narrative": "n", "false_positive_risk": "bajo",
+    }).model_dump_json()
+
+    class FakeProvider:
+        responses = ["texto sin json", valid]
+        def __init__(self, name, cfg): pass
+        def chat(self, *a, **k): return FakeProvider.responses.pop(0)
+
+    monkeypatch.setattr(registry, "AiProvider", FakeProvider)
+    from app.models import LlmCallLog
+    with Session(eng) as s:
+        registry.execute_task("analisis_profundo", "sys", "ctx",
+                              validators={"analisis_profundo": CampaignAnalysis}, session=s)
+        logs = list(s.exec(select(LlmCallLog).where(LlmCallLog.task == "analisis_profundo").order_by(LlmCallLog.id)).all())
+        assert len(logs) == 2
+        assert logs[0].ok is False and logs[0].repair_attempts == 0
+        assert logs[1].ok is True and logs[1].repair_attempts == 1
+
+
 # --------------------------------------------------------------------------- migración 5
 
 
@@ -612,14 +707,51 @@ def test_migracion_5_desde_v4_anade_tablas_columna_e_indice(tmp_path):
                              "VALUES ('otro', 'mistral', 'https://api.mistral.ai/v1', 'm', '2026-12-27 10:00:00', '2026-12-27 10:00:00')")
         conn.exec_driver_sql("PRAGMA user_version = 4")
     applied = migrations.apply_migrations(eng)
-    assert applied == [5] and migrations.schema_version(eng) == 5
+    assert applied == [5, 6] and migrations.schema_version(eng) == 6
     tables = set(inspect(eng).get_table_names())
     assert {"agent_artifact", "campaign_chat_message"} <= tables
     cols = {c["name"] for c in inspect(eng).get_columns("llm_profile")}
-    assert "web_search" in cols
+    assert "web_search" in cols and "max_input_tokens" in cols
     with eng.connect() as conn:
         rows = dict(conn.exec_driver_sql("SELECT name, web_search FROM llm_profile").fetchall())
         assert rows["unsloth-local"] == 1 and rows["otro"] == 0
+        inputs = dict(conn.exec_driver_sql("SELECT name, max_input_tokens FROM llm_profile").fetchall())
+        assert inputs["unsloth-local"] == 8192 and inputs["otro"] == 0
         assert conn.exec_driver_sql("SELECT count(*) FROM agent_artifact").scalar() == 0
         assert conn.exec_driver_sql("SELECT count(*) FROM campaign_chat_message").scalar() == 0
     assert migrations.apply_migrations(eng) == []  # idempotente
+
+
+def test_migracion_6_anade_max_input_tokens_y_repair_attempts(tmp_path):
+    db = tmp_path / "v5.db"
+    eng = create_engine(f"sqlite:///{db.as_posix()}")
+    with eng.begin() as conn:
+        conn.exec_driver_sql(
+            "CREATE TABLE llm_profile (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL, provider VARCHAR NOT NULL DEFAULT 'custom', "
+            "api_url VARCHAR NOT NULL DEFAULT '', model VARCHAR NOT NULL DEFAULT '', max_tokens INTEGER NOT NULL DEFAULT 2048, "
+            "context_tokens INTEGER NOT NULL DEFAULT 0, timeout INTEGER NOT NULL DEFAULT 120, is_default BOOLEAN NOT NULL DEFAULT 0, "
+            "web_search BOOLEAN NOT NULL DEFAULT 0, created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "CREATE TABLE llm_call_log (id INTEGER PRIMARY KEY, task VARCHAR NOT NULL DEFAULT '', profile VARCHAR NOT NULL DEFAULT '', "
+            "provider VARCHAR NOT NULL DEFAULT '', model VARCHAR NOT NULL DEFAULT '', ms INTEGER NOT NULL DEFAULT 0, "
+            "prompt_tokens_est INTEGER NOT NULL DEFAULT 0, max_tokens INTEGER NOT NULL DEFAULT 0, ok BOOLEAN NOT NULL DEFAULT 0, "
+            "error VARCHAR, created_at DATETIME NOT NULL)"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO llm_profile (name, provider, model, created_at, updated_at) VALUES "
+            "('local', 'custom', 'm', '2026-12-29 10:00:00', '2026-12-29 10:00:00'), "
+            "('cloud', 'mistral', 'm', '2026-12-29 10:00:00', '2026-12-29 10:00:00')"
+        )
+        conn.exec_driver_sql(
+            "INSERT INTO llm_call_log (task, profile, provider, model, ms, prompt_tokens_est, max_tokens, ok, created_at) "
+            "VALUES ('t', 'p', 'custom', 'm', 100, 10, 10, 1, '2026-12-29 10:00:00')"
+        )
+        conn.exec_driver_sql("PRAGMA user_version = 5")
+    applied = migrations.apply_migrations(eng)
+    assert applied == [6] and migrations.schema_version(eng) == 6
+    with eng.connect() as conn:
+        inputs = dict(conn.exec_driver_sql("SELECT name, max_input_tokens FROM llm_profile").fetchall())
+        assert inputs["local"] == 8192 and inputs["cloud"] == 0
+        assert conn.exec_driver_sql("SELECT repair_attempts FROM llm_call_log").scalar() == 0
+    assert migrations.apply_migrations(eng) == []

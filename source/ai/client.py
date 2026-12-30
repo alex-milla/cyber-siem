@@ -112,6 +112,12 @@ class AiProvider:
             if self.http is not None:
                 return self.http.post(url, json=body, headers=headers, timeout=timeout)
             return httpx.post(url, json=body, headers=headers, timeout=timeout)
+        except httpx.TimeoutException as exc:
+            raise ProviderError(
+                f"El modelo en {self.name} superó el timeout de {self.timeout:.0f} s "
+                f"({type(exc).__name__}). Reduce max_tokens o el tamaño de trozo/contexto "
+                "(max_input_tokens), desactiva «think» en la tarea o usa un modelo más ligero."
+            ) from exc
         except httpx.HTTPError as exc:
             raise ProviderError(f"HTTP error de red con {self.name}: {type(exc).__name__}: {exc}") from exc
 

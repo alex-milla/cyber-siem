@@ -106,9 +106,15 @@ def _task_profiles(session: Any, task: str) -> list[Any]:
 
 
 def _task_input_budget(session: Any, task: str, system: str, max_output: int) -> int:
-    """Presupuesto de entrada usando la menor ventana de la cadena (garantía)."""
+    """Presupuesto de entrada usando la menor ventana/tope de la cadena (garantía)."""
     profiles = _task_profiles(session, task)
-    windows = [chunker.effective_window(registry.profile_window_tokens(p)) for p in profiles]
+    windows: list[int] = []
+    for profile in profiles:
+        win = chunker.effective_window(registry.profile_window_tokens(profile))
+        cap = int(getattr(profile, "max_input_tokens", 0) or 0)
+        if cap > 0:
+            win = min(win, cap)
+        windows.append(win)
     window = min(windows) if windows else chunker.effective_window(0)
     return chunker.input_budget(window, system, max_output)
 
@@ -414,7 +420,8 @@ def run_extractor(
 
     ev = evidence if evidence is not None else _get_evidence(campaign_id, session, ch)
     system = ai_router.EXTRACT_SYSTEM_PROMPT
-    budget = _task_input_budget(session, "extraccion_indicadores", system, 900)
+    # Salida acotada (512; el reintento reparador llega a ~768): reduce timeouts en GPU pequeña.
+    budget = _task_input_budget(session, "extraccion_indicadores", system, 512)
     chunks = _build_extraction_chunks(ev, system, budget)
     if not chunks:
         chunks = [{"kind": "aggregates", "meta": {"campaign_id": campaign_id}, "aggregates": {}}]
@@ -435,7 +442,7 @@ def run_extractor(
         try:
             res = _run_json_task(
                 "extraccion_indicadores", system, user_text, ChunkExtraction,
-                session=session, config=config, max_tokens_cap=900, should_stop=should_stop,
+                session=session, config=config, max_tokens_cap=512, should_stop=should_stop,
             )
             parts.append(res["validated"])  # type: ignore[arg-type]
             provider = str(res.get("provider") or provider)
