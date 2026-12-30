@@ -370,6 +370,30 @@ def _split_event_chunk(chunk: list[dict[str, Any]], meta: dict[str, Any], budget
     return _split_event_chunk(chunk[:mid], meta, budget) + _split_event_chunk(chunk[mid:], meta, budget)
 
 
+def save_error_artifact(
+    session: Any,
+    campaign_id: str,
+    agent_id: str,
+    reason: str,
+    *,
+    warnings: list[str] | None = None,
+    coverage: dict[str, Any] | None = None,
+    limitations: list[str] | None = None,
+) -> Any:
+    """Guarda un artefacto con estado error para que la UI/OSINT muestren el motivo real."""
+    payload = {
+        "status": "error",
+        "reason": str(reason or "error desconocido")[:2000],
+        "warnings": list(warnings or [])[:40],
+        "limitations": list(limitations or [])[:40],
+        "coverage": dict(coverage or {}),
+        "indicators": [], "behaviors": [], "evidence": [],
+        "queries": [], "findings": [], "known_campaigns": [], "summary": "",
+        "provider": "", "model": "",
+    }
+    return save_artifact(session, campaign_id, agent_id, payload)
+
+
 def run_extractor(
     campaign_id: str,
     *,
@@ -379,8 +403,13 @@ def run_extractor(
     evidence: dict[str, Any] | None = None,
     progress_cb: Callable[..., Any] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    allow_failure: bool = False,
 ) -> Any:
-    """Ejecuta el agente extractor por trozos, fusiona y guarda `agent_artifact`."""
+    """Ejecuta el agente extractor por trozos, fusiona y guarda `agent_artifact`.
+
+    Si todos los trozos fallan guarda un artefacto `status="error"` y lanza AiError,
+    salvo `allow_failure=True` (el pipeline sigue y OSINT ve el motivo real).
+    """
     from ai import router as ai_router
 
     ev = evidence if evidence is not None else _get_evidence(campaign_id, session, ch)
@@ -395,6 +424,7 @@ def run_extractor(
     failed = 0
     provider = model = ""
     calls = 0
+    repair_attempts = 0
     for idx, chunk in enumerate(chunks, start=1):
         _check_stop(should_stop)
         _emit(progress_cb, "extrayendo", idx - 1, total, 10 + int(45 * (idx - 1) / max(1, total)))
@@ -410,22 +440,32 @@ def run_extractor(
             parts.append(res["validated"])  # type: ignore[arg-type]
             provider = str(res.get("provider") or provider)
             model = str(res.get("model") or model)
+            repair_attempts += int(res.get("repair_attempts", 0) or 0)
             calls += 1
         except Exception as exc:  # noqa: BLE001 - un trozo fallido no para el resto
             failed += 1
             warnings.append(f"Trozo {idx}/{total} falló: {type(exc).__name__}: {exc}")
             logger.warning("extractor %s trozo %d/%d falló: %s", campaign_id, idx, total, exc)
         _emit(progress_cb, "extrayendo", idx, total, 10 + int(45 * idx / max(1, total)))
-    if not parts:
-        raise registry._ai_error(
-            "El agente extractor no pudo analizar ningún trozo: " + (warnings[-1] if warnings else "sin detalle")
-        )
-    merged = merge_extractions(parts)
     coverage = dict(ev.get("coverage") or {})
     coverage.update({
         "chunks_total": total, "chunks_ok": calls, "chunks_failed": failed,
         "truncated_chunks": any(c.get("kind") == "truncated" for c in chunks),
     })
+    if not parts:
+        reason = "El agente extractor no pudo analizar ningún trozo: " + (
+            warnings[-1] if warnings else "sin detalle"
+        )
+        logger.warning("extractor %s: %s", campaign_id, reason)
+        save_error_artifact(
+            session, campaign_id, "extractor_indicadores", reason,
+            warnings=warnings + list(ev.get("warnings") or []),
+            coverage=coverage, limitations=list(ev.get("limitations") or []),
+        )
+        if allow_failure:
+            return latest_artifact(session, campaign_id, "extractor_indicadores")
+        raise registry._ai_error(reason)
+    merged = merge_extractions(parts)
     payload = {
         "status": "ok",
         "indicators": merged["indicators"],
@@ -434,6 +474,7 @@ def run_extractor(
         "limitations": merged["limitations"] + list(ev.get("limitations") or []),
         "coverage": coverage,
         "warnings": warnings + list(ev.get("warnings") or []),
+        "repair_attempts": repair_attempts,
         "provider": provider, "model": model,
     }
     return save_artifact(session, campaign_id, "extractor_indicadores", payload, provider=provider, model=model)
@@ -483,22 +524,35 @@ def run_osint(
     from ai import router as ai_router
 
     ev = evidence if evidence is not None else _get_evidence(campaign_id, session, ch)
-    art = extraction_artifact or latest_artifact(session, campaign_id, "extractor_indicadores")
+    art = extraction_artifact if extraction_artifact is not None else latest_artifact(session, campaign_id, "extractor_indicadores")
     extraction = artifact_payload(art)
-    if not extraction.get("indicators"):
-        # Intentar extraer primero si no hay artefacto
+
+    def _skip_artifact(reason: str) -> Any:
+        payload = {"status": "skipped", "reason": reason,
+                   "queries": [], "findings": [], "known_campaigns": [], "summary": "",
+                   "limitations": ["No hay indicadores que buscar."], "provider": "", "model": ""}
+        if not allow_unavailable:
+            raise registry._ai_error(reason)
+        return save_artifact(session, campaign_id, "osint_web", payload)
+
+    # Si el extractor ya falló en el pipeline no se reintenta: OSINT queda skipped con el motivo real.
+    if extraction.get("status") == "error":
+        return _skip_artifact(f"Extracción falló: {extraction.get('reason') or 'sin detalle'}")
+    if not extraction.get("indicators") and art is None:
+        # Sin artefacto previo (p. ej. botón OSINT suelto): extraer primero
         try:
             art = run_extractor(campaign_id, session=session, ch=ch, config=config,
-                                evidence=ev, progress_cb=progress_cb, should_stop=should_stop)
+                                evidence=ev, progress_cb=progress_cb, should_stop=should_stop,
+                                allow_failure=True)
             extraction = artifact_payload(art)
         except Exception as exc:  # noqa: BLE001
             logger.warning("osint %s: sin extracción previa: %s", campaign_id, exc)
+            return _skip_artifact(f"Extracción falló: {type(exc).__name__}: {exc}")
+        if extraction.get("status") == "error":
+            return _skip_artifact(f"Extracción falló: {extraction.get('reason') or 'sin detalle'}")
     candidates = _osint_candidates(extraction, ev)
     if not candidates:
-        payload = {"status": "skipped", "reason": "Sin indicadores candidatos extraídos de los logs.",
-                   "queries": [], "findings": [], "known_campaigns": [], "summary": "",
-                   "limitations": ["No hay indicadores que buscar."], "provider": "", "model": ""}
-        return save_artifact(session, campaign_id, "osint_web", payload)
+        return _skip_artifact("Sin indicadores candidatos extraídos de los logs.")
     if not _chain_supports_web_search(session, "osint_campania"):
         payload = {
             "status": "unavailable",
@@ -553,6 +607,7 @@ def run_osint(
             "limitations": validated.limitations,
             "provider": str(res.get("provider") or ""), "model": str(res.get("model") or ""),
             "tools_used": bool(res.get("tools_used", True)),
+            "repair_attempts": int(res.get("repair_attempts", 0) or 0),
         }
         _emit(progress_cb, "buscando en internet", 1, 1, 68)
         return save_artifact(session, campaign_id, "osint_web", payload,
@@ -689,6 +744,7 @@ def run_analyst(
     if not isinstance(validated, CampaignAnalysis):
         raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
     payload = validated.model_dump()
+    payload["repair_attempts"] = int(res.get("repair_attempts", 0) or 0)
     # Añadir cobertura/OSINT de forma determinista si el modelo no lo hizo
     if not payload.get("coverage"):
         payload["coverage"] = ev.get("coverage") or {}
@@ -751,11 +807,20 @@ def analyze_campaign(
     try:
         extraction_art = run_extractor(
             campaign_id, session=session, ch=ch, config=config, evidence=ev,
-            progress_cb=progress_cb, should_stop=should_stop,
+            progress_cb=progress_cb, should_stop=should_stop, allow_failure=True,
         )
+        if extraction_art is not None and artifact_payload(extraction_art).get("status") == "error":
+            _emit(progress_cb, "extractor con error", 0, 1, 50)
     except Exception as exc:  # noqa: BLE001 - el informe puede seguir con la evidencia base
         logger.warning("pipeline %s: extractor falló: %s", campaign_id, exc)
         _emit(progress_cb, "extractor con error", 0, 1, 50)
+        try:
+            extraction_art = save_error_artifact(
+                session, campaign_id, "extractor_indicadores", f"{type(exc).__name__}: {exc}",
+                coverage=ev.get("coverage") or {}, limitations=ev.get("limitations") or [],
+            )
+        except Exception:  # noqa: BLE001
+            extraction_art = None
 
     osint_art = None
     if use_osint:
@@ -795,6 +860,7 @@ def run_single_agent(
         payload = artifact_payload(art)
         return {"agent_id": agent_id, "artifact_id": art.id, "status": payload.get("status", "ok"),
                 "indicators": len(payload.get("indicators") or []),
+                "reason": payload.get("reason", ""),
                 "provider": art.provider, "model": art.model}
     if agent_id == "osint_web":
         art = run_osint(campaign_id, session=session, ch=ch, config=config,
@@ -803,6 +869,7 @@ def run_single_agent(
         return {"agent_id": agent_id, "artifact_id": art.id, "status": payload.get("status", "ok"),
                 "findings": len(payload.get("findings") or []),
                 "known_campaigns": len(payload.get("known_campaigns") or []),
+                "reason": payload.get("reason", ""),
                 "provider": art.provider, "model": art.model}
     if agent_id == "analista_campana":
         analysis = run_analyst(campaign_id, session=session, ch=ch, config=config,

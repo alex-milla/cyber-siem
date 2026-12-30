@@ -115,6 +115,36 @@ def test_render_informe_ampliado_y_payload_antiguo(env):
     assert old.status_code == 200 and "Análisis IA" in old.text
 
 
+def test_render_artefacto_extractor_error_y_osint_skipped(env):
+    cid = env.campaigns["net"]
+    t0 = datetime(2026, 12, 29, 21, 0, tzinfo=timezone.utc)
+    with Session(env.engine) as s:
+        s.add(AgentArtifact(
+            campaign_id=cid, agent_id="extractor_indicadores", provider="", model="",
+            payload=json.dumps({
+                "status": "error",
+                "reason": "El agente extractor no pudo analizar ningún trozo: la respuesta no contiene un objeto JSON válido",
+                "warnings": ["Trozo 1/2 falló: sin JSON"],
+                "coverage": {"chunks_total": 2, "chunks_ok": 0, "events_total": 8, "events_sampled": 8},
+            }), created_at=t0,
+        ))
+        s.add(AgentArtifact(
+            campaign_id=cid, agent_id="osint_web", provider="", model="",
+            payload=json.dumps({"status": "skipped", "reason": "Extracción falló: sin JSON válido",
+                                "findings": [], "known_campaigns": []}), created_at=t0,
+        ))
+        s.commit()
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    html = r.text
+    assert "La extracción de indicadores falló" in html
+    assert "no contiene un objeto JSON válido" in html
+    assert "Trozo 1/2 falló: sin JSON" in html
+    assert "Extracción falló: sin JSON válido" in html
+    assert "Cobertura: 0/2 trozos" in html
+
+
 # --------------------------------------------------------------------------- jobs de agentes / API
 
 

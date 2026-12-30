@@ -20,6 +20,7 @@ import time
 from typing import Any, Iterator
 
 import yaml
+from pydantic import ValidationError as PydanticValidationError
 from sqlmodel import select
 
 from ai.client import (
@@ -571,13 +572,37 @@ def _clean_text(raw: str) -> str:
     return text
 
 
+JSON_LIST_WRAP = {
+    "extraccion_indicadores": "indicators",
+    "osint_campania": "findings",
+}
+
+
 def _transform(mode: str, validators: dict[str, type] | None, task: str, raw: str) -> dict[str, Any]:
     if mode == "json":
         schema = (validators or {}).get(task)
         if schema is None:
             raise _ai_error(f"Sin esquema de validación para la tarea: {task}")
-        return {"validated": schema.model_validate(extract_json_block(raw))}
+        data = extract_json_block(raw)
+        if isinstance(data, list):
+            # Algunos modelos devuelven directamente la lista de indicadores/hallazgos
+            wrap_key = JSON_LIST_WRAP.get(task)
+            if wrap_key:
+                data = {wrap_key: data}
+        if not isinstance(data, dict):
+            raise ValueError("el JSON de la respuesta no es un objeto")
+        return {"validated": schema.model_validate(data)}
     return {"text": _clean_text(raw)}
+
+
+def _is_repairable(exc: Exception) -> bool:
+    """Errores de formato JSON/validación que merecen un reintento correctivo."""
+    if isinstance(exc, PydanticValidationError):
+        return True
+    if isinstance(exc, ValueError):
+        msg = str(exc).lower()
+        return any(token in msg for token in ("json", "objeto", "validation", "field required", "input should"))
+    return False
 
 
 def _call_chain_once(
@@ -586,7 +611,11 @@ def _call_chain_once(
     max_tokens_cap: int | None = None, on_profile_error: Any = None,
     server_tools: list[str] | None = None, require_tools: bool = False,
 ) -> dict[str, Any]:
-    """Prueba la cadena de perfiles para una llamada concreta (con window_fit por perfil)."""
+    """Prueba la cadena de perfiles para una llamada concreta (con window_fit por perfil).
+
+    Si un modelo local devuelve JSON ausente o inválido, hace un único reintento
+    correctivo sobre el mismo perfil antes de pasar al siguiente eslabón.
+    """
     errors: list[str] = []
     tools_used = False
     for profile in profiles:
@@ -611,31 +640,75 @@ def _call_chain_once(
         fit = window_fit(system, user, cap, window)
         cfg["max_tokens"] = fit["max_tokens"]
         t0 = time.monotonic()
+        logged_attempt = False
+        repair_attempted = False
         try:
             provider = AiProvider(profile.name, cfg)
             raw = provider.chat(fit["system"], fit["user"], profile.model, temperature, json_mode=(mode == "json"))
-            result = _transform(mode, validators, task, raw)
+            try:
+                result = _transform(mode, validators, task, raw)
+                final_fit = fit
+                final_cap = cap
+            except Exception as exc:
+                if mode != "json" or not _is_repairable(exc):
+                    raise
+                repair_attempted = True
+                log_call(
+                    session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
+                    ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
+                    max_tokens=fit["max_tokens"], ok=False,
+                    error=f"reparación: {type(exc).__name__}: {exc}"[:500],
+                )
+                logged_attempt = True
+                logger.info("IA tarea=%s: respuesta JSON inválida en %s (%s); reintento reparador", task, profile.name, exc)
+                repair_system = (
+                    str(fit["system"]).rstrip()
+                    + "\n\nCORRECCIÓN OBLIGATORIA: la respuesta anterior no cumplió el formato JSON esperado "
+                    + f"({type(exc).__name__}: {str(exc)[:300]}). "
+                    + "Devuelve EXCLUSIVAMENTE un objeto JSON válido con el esquema pedido, sin texto adicional ni vallas de código."
+                ).strip()
+                retry_cap = int(min(int(profile.max_tokens or cap), max(int(cap), int(cap * 1.5))))
+                fit2 = window_fit(repair_system, fit["user"], retry_cap, window)
+                cfg2 = dict(cfg)
+                cfg2["max_tokens"] = fit2["max_tokens"]
+                provider = AiProvider(profile.name, cfg2)
+                raw2 = provider.chat(fit2["system"], fit2["user"], profile.model, temperature, json_mode=True)
+                try:
+                    result = _transform(mode, validators, task, raw2)
+                except Exception as exc2:
+                    log_call(
+                        session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
+                        ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit2["prompt_tokens"],
+                        max_tokens=fit2["max_tokens"], ok=False,
+                        error=f"reparación falló: {type(exc2).__name__}: {exc2}"[:500],
+                    )
+                    raise exc2 from exc
+                final_fit = fit2
+                final_cap = retry_cap
             log_call(
                 session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
-                ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
-                max_tokens=fit["max_tokens"], ok=True, error=None,
+                ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=final_fit["prompt_tokens"],
+                max_tokens=final_fit["max_tokens"], ok=True, error=None,
             )
             tools_used = bool(cfg.get("server_tools"))
             return {
                 "provider": profile.name, "profile_id": profile.id, "provider_kind": profile.provider,
-                "model": profile.model, "clipped": fit["clipped"], "notice": fit["notice"],
-                "prompt_tokens_est": fit["prompt_tokens"], "max_tokens": fit["max_tokens"],
-                "window": window, "tools_used": tools_used, **result,
+                "model": profile.model, "clipped": final_fit["clipped"], "notice": final_fit["notice"],
+                "prompt_tokens_est": final_fit["prompt_tokens"], "max_tokens": final_fit["max_tokens"],
+                "window": window, "tools_used": tools_used,
+                "repair_attempts": 1 if repair_attempted else 0, **result,
             }
         except Exception as exc:  # noqa: BLE001
-            msg = f"{profile.name}:{profile.model} -> {type(exc).__name__}: {exc}"
+            suffix = " (tras reintento de reparación)" if repair_attempted else ""
+            msg = f"{profile.name}:{profile.model} -> {type(exc).__name__}: {exc}{suffix}"
             errors.append(msg)
             logger.warning("IA tarea=%s eslabón falló: %s", task, msg)
-            log_call(
-                session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
-                ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
-                max_tokens=fit["max_tokens"], ok=False, error=f"{type(exc).__name__}: {exc}",
-            )
+            if not logged_attempt:
+                log_call(
+                    session, task=task, profile=profile.name, provider=profile.provider, model=profile.model,
+                    ms=int((time.monotonic() - t0) * 1000), prompt_tokens_est=fit["prompt_tokens"],
+                    max_tokens=fit["max_tokens"], ok=False, error=f"{type(exc).__name__}: {exc}",
+                )
             if on_profile_error is not None:
                 try:
                     on_profile_error(profile, exc)

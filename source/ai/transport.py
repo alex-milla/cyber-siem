@@ -261,45 +261,43 @@ def strip_thinking(content: str | None, reasoning: str | None = None) -> tuple[s
     return text.strip(), "\n\n".join(p for p in parts if p).strip()
 
 
-def extract_json_block(text: str) -> Any:
-    """Extrae el primer objeto/lista JSON válido (tolera vallas Markdown y texto alrededor)."""
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _strip_code_fences(text: str) -> str:
     raw = (text or "").strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", raw)
         raw = re.sub(r"\s*```$", "", raw).strip()
-    try:
-        return json.loads(raw)
-    except ValueError:
-        pass
-    for opener, closer in (("{", "}"), ("[", "]")):
-        start = raw.find(opener)
-        if start == -1:
+    return raw
+
+
+def call_json_candidates(text: str) -> list[str]:
+    """Devuelve el texto a intentar parsear (original y con comas finales toleradas)."""
+    return [text] if _TRAILING_COMMA_RE.search(text) is None else [text, _TRAILING_COMMA_RE.sub(r"\1", text)]
+
+
+def extract_json_block(text: str) -> Any:
+    """Extrae el primer objeto/lista JSON válido (tolera vallas Markdown, texto alrededor,
+    candidatos anidados y comas finales). Lanza ValueError si no hay ninguno."""
+    raw = _strip_code_fences(text)
+    if not raw:
+        raise ValueError("la respuesta no contiene un objeto JSON válido")
+    # 1) JSON limpio (con o sin comas finales)
+    for candidate in call_json_candidates(raw):
+        try:
+            return json.loads(candidate)
+        except ValueError:
             continue
-        depth = 0
-        in_str = False
-        escaped = False
-        for idx in range(start, len(raw)):
-            ch = raw[idx]
-            if in_str:
-                if escaped:
-                    escaped = False
-                elif ch == "\\":
-                    escaped = True
-                elif ch == '"':
-                    in_str = False
+    # 2) Buscar cualquier objeto/lista válido a partir de cada '{' o '['
+    decoder = json.JSONDecoder()
+    for candidate in call_json_candidates(raw):
+        for match in re.finditer(r"[\[{]", candidate):
+            try:
+                obj, _end = decoder.raw_decode(candidate, match.start())
+                return obj
+            except ValueError:
                 continue
-            if ch == '"':
-                in_str = True
-            elif ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    candidate = raw[start: idx + 1]
-                    try:
-                        return json.loads(candidate)
-                    except ValueError:
-                        break
     raise ValueError("la respuesta no contiene un objeto JSON válido")
 
 

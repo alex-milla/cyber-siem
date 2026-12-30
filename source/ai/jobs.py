@@ -128,6 +128,39 @@ def _job_cancelled(job_id: int) -> bool:
         return False
 
 
+def _pipeline_warnings(session: Any, campaign_id: str) -> dict[str, Any]:
+    """Avisos/estados de los agentes intermedios del pipeline para el resultado del job."""
+    from ai import agents
+
+    warnings: list[str] = []
+    ext_status = ""
+    osint_status = ""
+    try:
+        ext = agents.latest_artifact(session, campaign_id, "extractor_indicadores")
+        if ext is not None:
+            ep = agents.artifact_payload(ext)
+            ext_status = str(ep.get("status") or "")
+            if ext_status == "error":
+                warnings.append(f"Extractor: {ep.get('reason') or 'error'}")
+            else:
+                for item in (ep.get("warnings") or [])[:3]:
+                    warnings.append(f"Extractor: {item}")
+        osint = agents.latest_artifact(session, campaign_id, "osint_web")
+        if osint is not None:
+            op = agents.artifact_payload(osint)
+            osint_status = str(op.get("status") or "")
+            if osint_status != "ok":
+                detail = op.get("reason") or "; ".join(op.get("limitations") or [])
+                warnings.append(f"OSINT ({osint_status or 'sin estado'}): {str(detail)[:300]}")
+    except Exception as exc:  # noqa: BLE001 - informativo
+        logger.warning("pipeline %s: no se pudieron leer avisos de artefactos: %s", campaign_id, exc)
+    return {
+        "warnings": warnings[:8],
+        "extractor_status": ext_status,
+        "osint_status": osint_status,
+    }
+
+
 def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress: Any) -> dict[str, Any]:
     def job_progress(phase: str | None = None, done: int | None = None,
                      total: int | None = None, percent: int | None = None) -> None:
@@ -147,6 +180,7 @@ def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress
         finally:
             _close_ch(ch)
         progress("guardando", 1, 1, 98)
+        extra = _pipeline_warnings(session, campaign_id)
         return {
             "campaign_id": campaign_id,
             "analysis_id": analysis.id,
@@ -155,6 +189,7 @@ def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress
             "verdict": analysis.verdict,
             "confidence": analysis.confidence,
             "created_at": iso_z(analysis.created_at),
+            **extra,
         }
     if kind == "run_agent":
         from ai import agents

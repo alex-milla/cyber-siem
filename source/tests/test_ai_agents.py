@@ -437,6 +437,158 @@ def test_chat_valida_pregunta_y_mensaje(tmp_path, monkeypatch):
             agents.run_campaign_chat_reply("cmp-1", 999, session=s, ch=None)
 
 
+# --------------------------------------------------------------------------- robustez v0.0.0.10
+
+
+def test_esquemas_tolerantes_framework_similarity_y_campos_de_texto():
+    base = {
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan",
+        "framework_similarity": "escáneres clásicos",
+        "severity": "media", "narrative": "n", "false_positive_risk": "bajo",
+    }
+    m = CampaignAnalysis.model_validate(base)
+    assert m.framework_similarity.matches == ["escáneres clásicos"] and m.framework_similarity.evidence == ""
+    m2 = CampaignAnalysis.model_validate({**base, "framework_similarity": ["ARTEX", "Nuclei"]})
+    assert m2.framework_similarity.matches == ["ARTEX", "Nuclei"]
+    m3 = CampaignAnalysis.model_validate({**base, "framework_similarity": {"ARTEX": "UA observado"}})
+    assert m3.framework_similarity.matches == ["ARTEX"]
+    # Texto devuelto como lista/dict no tumba el esquema
+    ce = ChunkExtraction.model_validate({
+        "summary": ["resumen 1", "resumen 2"],
+        "indicators": [{"type": "ip", "value": ["1.2.3.4"], "role": {"text": "scanner"}}],
+    })
+    assert ce.summary == "resumen 1; resumen 2"
+    assert ce.indicators[0].value == "1.2.3.4" and ce.indicators[0].role == "scanner"
+    osint = OsintReport.model_validate({"status": {"text": "ok"}, "summary": ["a", "b"]})
+    assert osint.status == "ok" and osint.summary == "a; b"
+    chat = ChatReply.model_validate({"answer": ["línea 1", "línea 2"], "sources": "logs"})
+    assert "línea 1" in chat.answer and chat.sources == ["logs"]
+    # La validación estricta de los campos de clasificación se mantiene
+    with pytest.raises(Exception):
+        CampaignAnalysis.model_validate({**base, "verdict": "hackeado"})
+    with pytest.raises(Exception):
+        CampaignAnalysis.model_validate({**base, "severity": "extrema"})
+
+
+def test_extract_json_block_candidatos_comas_y_vallas():
+    from ai.transport import extract_json_block
+
+    assert extract_json_block('Aquí tienes: ```json\n{"a": 1}\n``` y más') == {"a": 1}
+    assert extract_json_block('{"a": [1, 2,], }') == {"a": [1, 2]}
+    assert extract_json_block('texto {roto} luego {"ok": true} fin') == {"ok": True}
+    assert extract_json_block('[{"type": "ip", "value": "1.2.3.4"}]') == [{"type": "ip", "value": "1.2.3.4"}]
+    with pytest.raises(ValueError, match="JSON"):
+        extract_json_block("no hay ningún objeto aquí")
+
+
+def test_registry_reintento_reparacion_json_y_validacion(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    valid = CampaignAnalysis.model_validate({
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan",
+        "framework_similarity": "escáneres clásicos", "severity": "media",
+        "narrative": "n", "false_positive_risk": "bajo",
+    }).model_dump_json()
+
+    class FakeProvider:
+        responses: list[str] = []
+        calls: list[dict] = []
+
+        def __init__(self, name, cfg):
+            self.cfg = cfg
+
+        def chat(self, system, user, model, temperature, json_mode=True):
+            FakeProvider.calls.append({"system": system, "user": user, "json_mode": json_mode,
+                                       "max_tokens": self.cfg.get("max_tokens")})
+            return FakeProvider.responses.pop(0)
+
+    monkeypatch.setattr(registry, "AiProvider", FakeProvider)
+    with Session(eng) as s:
+        # 1) Prosa sin JSON -> reintento correctivo -> JSON válido (con framework_similarity string)
+        FakeProvider.calls = []
+        FakeProvider.responses = ["No puedo devolver JSON ahora mismo, lo siento.", valid]
+        res = registry.execute_task(
+            "analisis_profundo", "sys", "contexto", validators={"analisis_profundo": CampaignAnalysis}, session=s,
+        )
+        assert res["validated"].framework_similarity.matches == ["escáneres clásicos"]
+        assert res["repair_attempts"] == 1 and len(FakeProvider.calls) == 2
+        assert "CORRECCIÓN OBLIGATORIA" in FakeProvider.calls[1]["system"]
+        assert FakeProvider.calls[0]["json_mode"] is True and FakeProvider.calls[1]["json_mode"] is True
+
+        # 2) JSON válido pero esquema inválido (verdict) -> reintento
+        FakeProvider.calls = []
+        bad = json.loads(valid); bad["verdict"] = "hackeado"
+        FakeProvider.responses = [json.dumps(bad), valid]
+        res2 = registry.execute_task(
+            "analisis_profundo", "sys", "contexto", validators={"analisis_profundo": CampaignAnalysis}, session=s,
+        )
+        assert res2["repair_attempts"] == 1 and res2["validated"].verdict == "recon"
+        assert len(FakeProvider.calls) == 2
+
+        # 3) Lista directa de indicadores -> se envuelve en {"indicators": [...]}
+        FakeProvider.calls = []
+        FakeProvider.responses = ['[{"type": "ip", "value": "1.2.3.4", "count": 2}]']
+        res3 = registry.execute_task(
+            "extraccion_indicadores", "sys", "trozo", validators={"extraccion_indicadores": ChunkExtraction}, session=s,
+        )
+        assert res3["repair_attempts"] == 0 and res3["validated"].indicators[0].value == "1.2.3.4"
+        assert len(FakeProvider.calls) == 1
+
+        # 4) Si el reintento también falla, el error es claro y no hay tercer intento
+        FakeProvider.calls = []
+        FakeProvider.responses = ["texto sin json", "otra vez texto"]
+        with pytest.raises(AiError, match="reintento de reparación"):
+            registry.execute_task(
+                "analisis_profundo", "sys", "contexto", validators={"analisis_profundo": CampaignAnalysis}, session=s,
+            )
+        assert len(FakeProvider.calls) == 2
+
+
+def test_pipeline_extractor_falla_guarda_error_y_osint_skipped_con_motivo(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=True)
+    ch = EvidenceFakeCH(25)
+    calls: list[str] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        calls.append(task)
+        if task == "extraccion_indicadores":
+            raise AiError("Toda la cadena 'extraccion_indicadores' falló. Último error: sin JSON")
+        if task == "osint_campania":
+            raise AssertionError("OSINT no debería llamarse si la extracción falló")
+        assert task == "analisis_profundo"
+        return _result(CampaignAnalysis.model_validate({
+            "verdict": "recon", "confidence": 0.6, "campaign_type": "scan",
+            "framework_similarity": {}, "severity": "media", "narrative": "informe base",
+            "recommended_actions": [], "false_positive_risk": "medio",
+        }))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        analysis = agents.analyze_campaign("cmp-1", session=s, ch=ch)
+        assert analysis.verdict == "recon" and analysis.campaign_id == "cmp-1"
+        assert calls.count("extraccion_indicadores") == 2  # 2 trozos fallidos
+        assert calls[-1] == "analisis_profundo" and "osint_campania" not in calls
+        ext = agents.latest_artifact(s, "cmp-1", "extractor_indicadores")
+        ep = json.loads(ext.payload)
+        assert ep["status"] == "error" and "no pudo analizar ningún trozo" in ep["reason"]
+        assert ep["coverage"]["chunks_total"] >= 1 and ep["coverage"]["chunks_ok"] == 0
+        osint = agents.latest_artifact(s, "cmp-1", "osint_web")
+        op = json.loads(osint.payload)
+        assert op["status"] == "skipped" and op["reason"].startswith("Extracción falló:")
+        from ai import jobs as ai_jobs
+
+        warn = ai_jobs._pipeline_warnings(s, "cmp-1")
+        assert warn["extractor_status"] == "error" and warn["osint_status"] == "skipped"
+        assert any(w.startswith("Extractor:") for w in warn["warnings"])
+        assert any(w.startswith("OSINT (skipped): Extracción falló:") for w in warn["warnings"])
+
+        # Botón individual del extractor: guarda artefacto error y falla el job con el motivo
+        with pytest.raises(AiError, match="no pudo analizar ningún trozo"):
+            agents.run_extractor("cmp-1", session=s, ch=ch)
+        assert json.loads(agents.latest_artifact(s, "cmp-1", "extractor_indicadores").payload)["status"] == "error"
+
+
 # --------------------------------------------------------------------------- migración 5
 
 

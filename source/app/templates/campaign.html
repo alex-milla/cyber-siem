@@ -124,7 +124,8 @@
       <span class="muted small">Solo administradores o analistas pueden lanzar el análisis con IA.</span></p>
     {% endif %}
     {% if extractor %}
-    <p class="muted small">Última extracción: {{ extractor.created_at|dt_short }} · {{ extractor.provider }}/{{ extractor.model }} · {{ (extractor.payload.get('indicators') or [])|length }} indicadores{% if extractor.payload.get('coverage', {}).get('chunks_total') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total') }} trozos{% endif %}</p>
+    <p class="muted small">Última extracción: {{ extractor.created_at|dt_short }} · {{ extractor.provider }}/{{ extractor.model }} · estado <strong>{{ extractor.payload.get('status', '—') }}</strong> · {{ (extractor.payload.get('indicators') or [])|length }} indicadores{% if extractor.payload.get('coverage', {}).get('chunks_total') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total') }} trozos{% endif %}{% if extractor.payload.get('repair_attempts') %} · {{ extractor.payload.get('repair_attempts') }} reintentos de formato{% endif %}</p>
+    {% if extractor.payload.get('status') == 'error' %}<p class="alert alert-error small">Extracción falló: {{ extractor.payload.get('reason') or 'error' }}</p>{% endif %}
     {% endif %}
     {% if osint %}
     <p class="muted small">Último OSINT: {{ osint.created_at|dt_short }} · estado <strong>{{ osint.payload.get('status', '—') }}</strong>{% if osint.payload.get('reason') %} · {{ osint.payload.get('reason') }}{% endif %}</p>
@@ -274,6 +275,14 @@
   {% endif %}
   {% if extractor.payload.get('warnings') %}
   <p class="small muted">Avisos: {{ extractor.payload.get('warnings')|join(' · ') }}</p>
+  {% endif %}
+  {% elif extractor %}
+  <p class="alert alert-error">La extracción de indicadores falló: {{ extractor.payload.get('reason') or 'error desconocido' }}</p>
+  {% if extractor.payload.get('warnings') %}
+  <ul class="plain-list small">{% for w in extractor.payload.get('warnings', []) %}<li>{{ w }}</li>{% endfor %}</ul>
+  {% endif %}
+  {% if extractor.payload.get('coverage') %}
+  <p class="small muted">Cobertura: {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total', 0) }} trozos · {{ extractor.payload.get('coverage', {}).get('events_sampled', 0) }} eventos muestreados de {{ extractor.payload.get('coverage', {}).get('events_total', 0) }}.</p>
   {% endif %}
   {% else %}
   <p class="muted">Sin extracción de indicadores todavía. Ejecuta el agente «Extraer indicadores» o «Analizar con IA».</p>

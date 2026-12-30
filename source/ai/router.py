@@ -72,8 +72,8 @@ Extrae la MÁXIMA información útil y verificable, sin inventar nada:
    patrones de enumeración, etc., siempre con cifras del trozo.
 4. Limitaciones: si faltan method/status/cuerpo, dilo; no los inventes.
 
-Responde EXCLUSIVAMENTE con JSON válido:
-{summary, indicators: [{type, value, role, count, first_seen, last_seen, confidence, source:"logs", tags, suggested_ioc, notes}], behaviors: [texto], evidence: [{claim, evidence, confidence, source:"logs"}], limitations: [texto]}"""
+Responde EXCLUSIVAMENTE con UN objeto JSON válido (sin texto antes/después ni vallas de código):
+{"summary": "texto", "indicators": [{"type": "ip|asn|domain|path|user_agent|country|method|other", "value": "texto", "role": "texto", "count": 0, "first_seen": "", "last_seen": "", "confidence": 0.0, "source": "logs", "tags": [], "suggested_ioc": false, "notes": ""}], "behaviors": ["texto"], "evidence": [{"claim": "texto", "evidence": "texto", "confidence": 0.0, "source": "logs"}], "limitations": ["texto"]}"""
 
 OSINT_SYSTEM_PROMPT = """Eres un analista de threat intelligence. Recibirás indicadores extraídos de una campaña
 (JSON) y tienes disponible la herramienta web_search del servidor para buscar en internet.
@@ -135,7 +135,9 @@ INFORME COMPLETO y útil para un analista SOC, basado en evidencia:
 12. `limitations`: qué no se puede saber con los logs disponibles (p. ej. method/status/cuerpo ausentes).
 
 Usa `coverage` con la cobertura de eventos/trozos recibida. Si la evidencia es insuficiente, verdict="unknown".
-Responde EXCLUSIVAMENTE con JSON válido con todos los campos anteriores (los de texto en español)."""
+Responde EXCLUSIVAMENTE con UN objeto JSON válido (sin texto antes/después ni vallas) con todos los campos anteriores
+(los de texto en español). Importante: `framework_similarity` DEBE ser un objeto
+{"matches": ["nombre"], "evidence": "texto"}, nunca un string suelto."""
 
 TRIAGE_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás el contexto
 agregado de una campaña detectada por un SIEM (JSON). Priorízala para triaje:
@@ -205,18 +207,12 @@ def load_ai_config(path: str | Path | None = None) -> dict[str, Any]:
 
 def _extract_json(raw: str) -> dict[str, Any]:
     """Extrae el objeto JSON de la respuesta del modelo (tolera vallas Markdown)."""
-    text = (raw or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text).strip()
+    from ai.transport import extract_json_block
+
     try:
-        data = json.loads(text)
-    except ValueError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end <= start:
-            raise ValueError("la respuesta no contiene un objeto JSON")
-        data = json.loads(text[start:end + 1])
+        data = extract_json_block(raw)
+    except ValueError as exc:
+        raise ValueError("la respuesta no contiene un objeto JSON") from exc
     if not isinstance(data, dict):
         raise ValueError("el JSON de la respuesta no es un objeto")
     return data
@@ -305,6 +301,7 @@ def run_task(
             "clipped": res.get("clipped", False), "notice": res.get("notice", ""),
             "max_tokens": res.get("max_tokens"), "window": res.get("window"),
             "tools_used": bool(res.get("tools_used", False)),
+            "repair_attempts": int(res.get("repair_attempts", 0) or 0),
         }
     chain, temperature, providers_cfg = _prepare_chain(task, config)
     schema = validators.get(task)

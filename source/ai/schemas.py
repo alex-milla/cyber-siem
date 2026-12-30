@@ -1,9 +1,10 @@
 """Salida obligatoria de la IA, venga de donde venga (validación Pydantic)."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 VERDICTS = (
     "malicious_scan",
@@ -25,6 +26,30 @@ _SEVERITY_ALIASES = {
     "crítica": "critica",
 }
 _FP_ALIASES = {"low": "bajo", "medium": "medio", "high": "alto"}
+
+
+def _as_text(value: Any, max_len: int = 4000) -> str:
+    """Convierte un valor (str, lista, dict, número) en texto razonable para modelos pequeños."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()[:max_len]
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        for key in ("text", "content", "value", "summary", "evidence", "result"):
+            if value.get(key) is not None:
+                return _as_text(value.get(key), max_len)
+        try:
+            return json.dumps(value, ensure_ascii=False)[:max_len]
+        except (TypeError, ValueError):
+            return str(value)[:max_len]
+    if isinstance(value, (list, tuple, set)):
+        parts = [_as_text(item, max_len) for item in value]
+        return "; ".join(p for p in parts if p)[:max_len]
+    return str(value).strip()[:max_len]
 
 
 def _clean_str_list(value: Any) -> list[str]:
@@ -144,12 +169,12 @@ class Indicator(BaseModel):
     @field_validator("value", mode="before")
     @classmethod
     def _value(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:1000]
+        return _as_text(value, 1000)
 
     @field_validator("role", "notes", "source", mode="before")
     @classmethod
     def _text(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:2000]
+        return _as_text(value, 2000)
 
     @field_validator("count", mode="before")
     @classmethod
@@ -162,7 +187,7 @@ class Indicator(BaseModel):
     @field_validator("first_seen", "last_seen", mode="before")
     @classmethod
     def _seen(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:80]
+        return _as_text(value, 80)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -189,7 +214,7 @@ class EvidenceItem(BaseModel):
     @field_validator("claim", "evidence", "source", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 4000)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -211,7 +236,7 @@ class OsintFinding(BaseModel):
     @field_validator("indicator", "query", "summary", "source_url", "source_title", "date", "known_campaign", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:3000]
+        return _as_text(value, 3000)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -239,7 +264,7 @@ class OsintCampaign(BaseModel):
     @field_validator("name", "evidence", "source_url", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:2000]
+        return _as_text(value, 2000)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -255,7 +280,7 @@ class MitreDetail(BaseModel):
     @field_validator("id", "tactic", "evidence", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:2000]
+        return _as_text(value, 2000)
 
 
 class IocCandidate(BaseModel):
@@ -272,7 +297,7 @@ class IocCandidate(BaseModel):
     @field_validator("value", "reason", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return ("" if value is None else str(value).strip())[:1000]
+        return _as_text(value, 1000)
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -292,7 +317,7 @@ class ChunkExtraction(BaseModel):
     @field_validator("summary", mode="before")
     @classmethod
     def _summary(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 2000)
 
     @field_validator("indicators", mode="before")
     @classmethod
@@ -323,7 +348,7 @@ class OsintReport(BaseModel):
     @field_validator("status", "summary", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 4000)
 
     @field_validator("queries", "limitations", mode="before")
     @classmethod
@@ -352,7 +377,7 @@ class ChatReply(BaseModel):
     @field_validator("answer", "correction_note", mode="before")
     @classmethod
     def _texts(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 12000)
 
     @field_validator("contradicts_previous", mode="before")
     @classmethod
@@ -369,15 +394,46 @@ class FrameworkMatch(BaseModel):
     matches: list[str] = Field(default_factory=list)
     evidence: str = ""
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shape(cls, value: Any) -> Any:
+        """Los modelos pequeños devuelven a veces un string o una lista en vez del objeto."""
+        if value is None:
+            return {}
+        if isinstance(value, FrameworkMatch):
+            return value
+        if isinstance(value, str):
+            text = value.strip()
+            return {"matches": [text] if text else [], "evidence": ""}
+        if isinstance(value, (list, tuple, set)):
+            return {"matches": list(value), "evidence": ""}
+        if isinstance(value, dict):
+            data = dict(value)
+            if "matches" not in data and "evidence" not in data:
+                # {"ARTEX": "evidencia..."} o similar: usar claves/valores como pistas
+                values: list[str] = []
+                for key, item in data.items():
+                    if isinstance(item, str) and item.strip():
+                        values.append(str(key).strip() if str(key).strip() else item.strip())
+                    elif item:
+                        values.append(str(key).strip())
+                return {"matches": [v for v in values if v], "evidence": ""}
+            if not isinstance(data.get("matches"), (list, tuple, set, str)) and data.get("matches") is not None:
+                data["matches"] = [data["matches"]]
+            return data
+        return {"matches": [str(value)], "evidence": ""}
+
     @field_validator("matches", mode="before")
     @classmethod
     def _matches(cls, value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
         return _clean_str_list(value)
 
     @field_validator("evidence", mode="before")
     @classmethod
     def _evidence(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 4000)
 
 
 class CampaignAnalysis(BaseModel):
@@ -430,7 +486,7 @@ class CampaignAnalysis(BaseModel):
     @field_validator("campaign_type", mode="before")
     @classmethod
     def _campaign_type(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 200)
 
     @field_validator("severity", mode="before")
     @classmethod
@@ -458,7 +514,7 @@ class CampaignAnalysis(BaseModel):
     @field_validator("narrative", mode="before")
     @classmethod
     def _narrative(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 20000)
 
     @field_validator("recommended_actions", "limitations", "hunting_ideas", mode="before")
     @classmethod
@@ -468,7 +524,7 @@ class CampaignAnalysis(BaseModel):
     @field_validator("summary", "osint_status", mode="before")
     @classmethod
     def _summary(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
+        return _as_text(value, 4000)
 
     @field_validator("indicators", mode="before")
     @classmethod
@@ -514,7 +570,12 @@ class TriageSummary(BaseModel):
     @field_validator("campaign_id", mode="before")
     @classmethod
     def _cid(cls, value: Any) -> str:
-        return str(value or "").strip()
+        return _as_text(value, 200)
+
+    @field_validator("one_liner", mode="before")
+    @classmethod
+    def _one_liner_text(cls, value: Any) -> str:
+        return _as_text(value, 1000)
 
     @field_validator("priority", mode="before")
     @classmethod
@@ -526,8 +587,3 @@ class TriageSummary(BaseModel):
         if number < 1 or number > 5:
             raise ValueError(f"priority fuera de rango (1..5): {value!r}")
         return number
-
-    @field_validator("one_liner", mode="before")
-    @classmethod
-    def _one_liner(cls, value: Any) -> str:
-        return "" if value is None else str(value).strip()
