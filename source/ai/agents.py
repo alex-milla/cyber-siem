@@ -888,9 +888,19 @@ def _fallback_analysis_payload(
     zone = evidence.get("zone", "")
     events = evidence.get("events_total", evidence.get("events", 0)) or 0
     unique_ips = evidence.get("unique_ips", 0) or 0
+    # v0.0.0.22: distinguir «no ejecutada» de «falló» y «devolvió 0» para que el
+    # respaldo diga la verdad sobre la extracción (antes siempre «0 indicadores»).
+    if indicators:
+        extraction_note = f"{len(indicators)} indicadores extraídos de los logs"
+    elif extraction.get("status") == "error":
+        extraction_note = "sin extracción de indicadores (el extractor falló)"
+    elif not extraction:
+        extraction_note = "sin extracción de indicadores (no se ha ejecutado)"
+    else:
+        extraction_note = "sin indicadores estructurados del extractor"
     summary = (
         f"Informe automático de respaldo de {zone or campaign_id}: {events} eventos, "
-        f"{unique_ips} IPs únicas y {len(indicators)} indicadores extraídos de los logs."
+        f"{unique_ips} IPs únicas y {extraction_note}."
     )
     lines = [
         "## Resumen",
@@ -929,8 +939,21 @@ def _fallback_analysis_payload(
         lines += ["", f"OSINT: `{osint.get('status')}` {osint.get('reason') or ''}".strip()]
 
     limitations: list[str] = []
-    for src in (extraction.get("limitations") or [], evidence.get("limitations") or [],
-                [f"Informe automático de respaldo: {reason}"[:500]]):
+    extraction_limitation = ""
+    if extraction.get("status") == "error":
+        extraction_limitation = ("La extracción de indicadores falló: "
+                                 f"{str(extraction.get('reason') or 'sin detalle')[:300]}")
+    elif not extraction:
+        extraction_limitation = ("No se ha ejecutado la extracción de indicadores; este informe se basa "
+                                 "en los agregados de ClickHouse. Ejecuta «Extraer indicadores» o "
+                                 "«Analizar con IA» para incluir los indicadores en el informe.")
+    elif not indicators:
+        extraction_limitation = "El extractor no devolvió indicadores estructurados."
+    sources_lim: list[Any] = [extraction.get("limitations") or [], evidence.get("limitations") or [],
+                              [f"Informe automático de respaldo: {reason}"[:500]]]
+    if extraction_limitation:
+        sources_lim.append([extraction_limitation])
+    for src in sources_lim:
         for item in src:
             text = str(item).strip()
             if text and text not in limitations:
@@ -973,6 +996,62 @@ def _fallback_analysis_payload(
         "fallback_reason": str(reason)[:1000],
     }
     return payload
+
+
+ANALYST_SKELETON: dict[str, Any] = {
+    "verdict": "unknown",
+    "confidence": 0.0,
+    "campaign_type": "reconocimiento",
+    "severity": "media",
+    "false_positive_risk": "medio",
+    "summary": "Una frase de resumen en español.",
+    "narrative": "## Resumen\nTexto en Markdown con lo que consta en la evidencia.",
+    "indicators": [],
+    "observed_evidence": [],
+    "mitre_attack": [],
+    "mitre_details": [],
+    "framework_similarity": {"matches": [], "evidence": ""},
+    "ioc_candidates": [],
+    "hunting_ideas": [],
+    "recommended_actions": [],
+    "limitations": [],
+    "known_campaigns": [],
+    "osint_findings": [],
+    "osint_status": "skipped",
+    "coverage": {},
+}
+
+
+def _strict_analyst_payload(ev: dict[str, Any], extraction: dict[str, Any]) -> dict[str, Any]:
+    """Payload mínimo para el intento estricto del analista (v0.0.0.22).
+
+    Sin listas largas de IPs/paths/UAs (los modelos pequeños las copiaban como
+    respuesta) y con la plantilla literal del objeto dentro del mensaje del
+    usuario: el modelo solo tiene que copiarla y rellenarla.
+    """
+    return {
+        "task": "informe_final_de_campana (copia plantilla_respuesta y rellénala; NO eres el extractor)",
+        "campaign_id": ev.get("campaign_id"),
+        "zone": ev.get("zone"),
+        "tenant": ev.get("tenant"),
+        "window": ev.get("window"),
+        "rules": ev.get("rules"),
+        "events": ev.get("events_total", ev.get("events")),
+        "unique_ips": ev.get("unique_ips"),
+        "ips_type": ev.get("ips_type"),
+        "top_asns": (ev.get("asns") or ev.get("top_asns") or [])[:3],
+        "paths_top": [p.get("path") for p in (ev.get("paths_detail") or [])[:5] if isinstance(p, dict)],
+        "user_agents_top": [u.get("user_agent") for u in (ev.get("user_agents_detail") or [])[:3] if isinstance(u, dict)],
+        "indicadores_extraidos": (extraction.get("indicators") or [])[:10],
+        "coverage": ev.get("coverage") or {},
+        "limitations": ev.get("limitations") or [],
+        "instrucciones": (
+            "Rellena y devuelve EXCLUSIVAMENTE el objeto de plantilla_respuesta como ÚNICO JSON. "
+            "No devuelvas una lista ni un indicador suelto; los indicadores van dentro de la clave "
+            "indicators del objeto."
+        ),
+        "plantilla_respuesta": dict(ANALYST_SKELETON),
+    }
 
 
 def run_analyst(
@@ -1035,15 +1114,38 @@ def run_analyst(
             if not isinstance(validated, CampaignAnalysis):
                 raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
         except Exception as exc2:  # noqa: BLE001
-            # El analista nunca deja el job sin informe: si el modelo no cumple el
-            # contrato JSON de CampaignAnalysis, se guarda el informe determinista
-            # construido con la evidencia de la campaña (haya o no extracción/OSINT).
-            fallback_reason = f"{type(exc2).__name__}: {exc2}"
-            logger.warning("analista %s: informe de respaldo automático (%s)", campaign_id, fallback_reason)
-            _emit(progress_cb, "informe de respaldo", 1, 1, 88)
-            fallback_data = _fallback_analysis_payload(ev, extraction, osint, fallback_reason)
-            validated = CampaignAnalysis.model_validate(fallback_data)
-            res = {"provider": "fallback", "model": "evidencia+agentes", "repair_attempts": 0}
+            # Tercer intento (v0.0.0.22): payload mínimo sin listas + plantilla literal
+            # del objeto y system con modo estricto. Los modelos pequeños copiaban
+            # las listas del payload (indicadores) en vez de redactar el informe.
+            logger.warning("analista %s: reintento compacto falló (%s); intento estricto con plantilla", campaign_id, exc2)
+            _emit(progress_cb, "intento estricto", 1, 1, 84)
+            try:
+                strict_system = system + ai_router.STRICT_ANALYST_SUFFIX
+                strict_text = json.dumps(_strict_analyst_payload(ev, extraction), ensure_ascii=False)
+                strict_budget = _task_input_budget(session, "analisis_profundo", strict_system, 2000)
+                if chunker.estimate_tokens(strict_text) > strict_budget:
+                    strict_text = json.dumps(
+                        {k: v for k, v in _strict_analyst_payload(ev, extraction).items()
+                         if k not in ("paths_top", "user_agents_top", "top_asns")},
+                        ensure_ascii=False,
+                    )
+                res = _run_json_task(
+                    "analisis_profundo", strict_system, strict_text, CampaignAnalysis, session=session,
+                    config=config, max_tokens_cap=2000, should_stop=should_stop,
+                )
+                validated = res["validated"]
+                if not isinstance(validated, CampaignAnalysis):
+                    raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
+            except Exception as exc3:  # noqa: BLE001
+                # El analista nunca deja el job sin informe: si el modelo no cumple el
+                # contrato JSON de CampaignAnalysis, se guarda el informe determinista
+                # construido con la evidencia de la campaña (haya o no extracción/OSINT).
+                fallback_reason = f"{type(exc3).__name__}: {exc3}"
+                logger.warning("analista %s: informe de respaldo automático (%s)", campaign_id, fallback_reason)
+                _emit(progress_cb, "informe de respaldo", 1, 1, 88)
+                fallback_data = _fallback_analysis_payload(ev, extraction, osint, fallback_reason)
+                validated = CampaignAnalysis.model_validate(fallback_data)
+                res = {"provider": "fallback", "model": "evidencia+agentes", "repair_attempts": 0}
     payload = validated.model_dump()
     payload["repair_attempts"] = int((res or {}).get("repair_attempts", 0) or 0)
     if getattr(validated, "analysis_fallback", False):
@@ -1252,7 +1354,13 @@ def run_single_agent(
                 "reason": payload.get("reason", ""),
                 "provider": art.provider, "model": art.model}
     if agent_id == "analista_campana":
+        # v0.0.0.22: el botón «Generar informe» sintetiza también los artefactos que ya
+        # existan (extractor/OSINT), igual que el pipeline «Analizar con IA». Antes
+        # se ignoraban y el informe (y su respaldo) decía «0 indicadores extraídos».
+        extraction_art = latest_artifact(session, campaign_id, "extractor_indicadores")
+        osint_art = latest_artifact(session, campaign_id, "osint_web")
         analysis = run_analyst(campaign_id, session=session, ch=ch, config=config,
+                               extraction_artifact=extraction_art, osint_artifact=osint_art,
                                progress_cb=progress_cb, should_stop=should_stop)
         return {"agent_id": agent_id, "analysis_id": analysis.id, "provider": analysis.provider,
                 "model": analysis.model, "verdict": analysis.verdict, "confidence": analysis.confidence,

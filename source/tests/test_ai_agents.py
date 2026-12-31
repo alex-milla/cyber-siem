@@ -998,7 +998,9 @@ def test_run_analyst_reintento_compacto_y_fallback(tmp_path, monkeypatch):
         assert "Aviso" in p2["narrative"] and "Sondeo de backups" in p2["narrative"]
         assert p2["limitations"] and any("Sin method/status" in x for x in p2["limitations"])
         assert p2["analysis_fallback"] is True and p2["coverage"].get("fallback") is True
-        assert len(calls) == 2 and s.get(Campaign, "cmp-1").status == "analyzed"
+        # v0.0.0.22: tras el compacto hay un tercer intento estricto con plantilla
+        assert len(calls) == 3 and "plantilla_respuesta" in calls[2]["payload"]
+        assert len(calls) == 3 and s.get(Campaign, "cmp-1").status == "analyzed"
 
         # 3) Sin material previo (extractor error) el respaldo se construye solo con la evidencia:
         #    el job de análisis nunca se queda sin informe.
@@ -1015,15 +1017,131 @@ def test_run_analyst_reintento_compacto_y_fallback(tmp_path, monkeypatch):
         assert s.get(Campaign, "cmp-1").status == "analyzed"
 
 
+def test_run_analyst_intento_estricto_con_plantilla_y_sin_listas(tmp_path, monkeypatch):
+    """v0.0.0.22: si compacto falla, tercer intento con plantilla literal y sin listas largas."""
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+    valid = {
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan", "framework_similarity": {},
+        "severity": "media", "narrative": "informe estricto del modelo", "false_positive_risk": "bajo",
+    }
+    calls: list[dict] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        assert task == "analisis_profundo"
+        calls.append({"system": system, "user": json.loads(user)})
+        if len(calls) <= 2:
+            raise AiError("Toda la cadena 'analisis_profundo' falló. Último error: el JSON no tiene "
+                          "forma de CampaignAnalysis (recibido tipo list)")
+        return _result(CampaignAnalysis.model_validate(valid))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        a = agents.run_analyst("cmp-1", session=s, ch=ch)
+        assert len(calls) == 3  # normal -> compacto -> estricto con plantilla
+        strict = calls[2]
+        assert "MODO ESTRICTO" in strict["system"]
+        assert strict["user"]["plantilla_respuesta"]["verdict"] == "unknown"
+        assert strict["user"]["plantilla_respuesta"]["narrative"]
+        # El payload estricto no lleva las listas largas que el modelo copiaba
+        for lista in ("ips", "paths", "user_agents", "timeline", "campaign_history", "extracted_indicators"):
+            assert lista not in strict["user"]
+        assert "instrucciones" in strict["user"]
+        p = json.loads(a.payload)
+        assert a.provider == "unsloth-local" and p["analysis_fallback"] is False
+        assert p["narrative"] == "informe estricto del modelo"
+
+
+def test_run_single_agent_analista_incluye_artefactos_existentes(tmp_path, monkeypatch):
+    """v0.0.0.22: «Generar informe» sintetiza la extracción y el OSINT ya guardados."""
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+    valid = {
+        "verdict": "recon", "confidence": 0.8, "campaign_type": "scan", "framework_similarity": {},
+        "severity": "media", "narrative": "informe", "false_positive_risk": "bajo",
+    }
+    calls: list[dict] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        calls.append(json.loads(user))
+        return _result(CampaignAnalysis.model_validate(valid))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        agents.save_artifact(s, "cmp-1", "extractor_indicadores", {
+            "status": "ok",
+            "indicators": [{"type": "ip", "value": "1.2.3.4", "role": "scanner_ip", "count": 5,
+                            "confidence": 0.9, "suggested_ioc": True, "source": "logs",
+                            "tags": [], "notes": ""}],
+            "behaviors": ["Sondeo"], "evidence": [], "limitations": [], "coverage": {},
+        }, provider="unsloth-local", model="qwen")
+        agents.save_artifact(s, "cmp-1", "osint_web", {
+            "status": "ok",
+            "findings": [{"indicator": "1.2.3.4", "summary": "escáner conocido",
+                          "source_url": "https://example.com/scan"}],
+            "known_campaigns": [], "summary": "", "limitations": [], "queries": [],
+            "provider": "unsloth-local", "model": "qwen",
+        }, provider="unsloth-local", model="qwen")
+        res = agents.run_single_agent("analista_campana", "cmp-1", session=s, ch=ch)
+        assert res["agent_id"] == "analista_campana"
+        payload = calls[0]
+        assert payload["extracted_indicators"]["indicators"][0]["value"] == "1.2.3.4"
+        assert payload["osint"]["status"] == "ok"
+        assert payload["osint"]["findings"][0]["source_url"] == "https://example.com/scan"
+
+
+def test_fallback_distingue_extraccion_no_ejecutada_fallida_o_vacia(tmp_path, monkeypatch):
+    """v0.0.0.22: el respaldo explica por qué no hay indicadores (no ejecutada/falló/vacía)."""
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+
+    def failing(task, system, user, validators, config=None, **kwargs):
+        raise AiError("Toda la cadena 'analisis_profundo' falló. Último error: el JSON no tiene "
+                      "forma de CampaignAnalysis")
+
+    monkeypatch.setattr(ai_router, "run_task", failing)
+    with Session(eng) as s:
+        # Sin artefacto del extractor: «no se ha ejecutado»
+        a = agents.run_analyst("cmp-1", session=s, ch=ch)
+        p = json.loads(a.payload)
+        assert "no se ha ejecutado" in p["summary"]
+        assert any("No se ha ejecutado la extracción de indicadores" in x for x in p["limitations"])
+        # Extractor OK pero vacío: «sin indicadores estructurados»
+        ok_art = agents.save_artifact(s, "cmp-1", "extractor_indicadores", {
+            "status": "ok", "indicators": [], "behaviors": [], "evidence": [], "limitations": [],
+        }, provider="p", model="m")
+        a2 = agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=ok_art)
+        p2 = json.loads(a2.payload)
+        assert "sin indicadores estructurados" in p2["summary"]
+        assert any("no devolvió indicadores estructurados" in x for x in p2["limitations"])
+        # Extractor en error: se explica el fallo real
+        err_art = agents.save_error_artifact(s, "cmp-1", "extractor_indicadores", "timeout del proveedor")
+        a3 = agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=err_art)
+        p3 = json.loads(a3.payload)
+        assert "el extractor falló" in p3["summary"]
+        assert any("timeout del proveedor" in x for x in p3["limitations"])
+
+
 def test_system_prompt_analista_incluye_esqueleto_del_contrato():
     """El prompt debe mostrar el objeto CampaignAnalysis literal, no solo prosa."""
     prompt = ai_router.SYSTEM_PROMPT
-    assert "EJEMPLO DE SALIDA" in prompt
-    assert '{"verdict":"' in prompt
+    assert "EJEMPLO DE FORMA" in prompt
+    assert "EJEMPLO DE SALIDA" not in prompt  # v0.0.0.22: sin ejemplo anidado copiable
+    assert '{"verdict":' in prompt
     for key in ('"verdict"', '"confidence"', '"campaign_type"', '"severity"', '"narrative"',
                 '"false_positive_risk"', '"indicators"', '"recommended_actions"', '"ioc_candidates"'):
         assert key in prompt
-    assert "nunca un array" in prompt.lower() or "nunca un array [...]" in prompt
+    assert "nunca un array" in prompt.lower()
+    # Regresión (v0.0.0.22): el ejemplo NO debe contener un indicador anidado completo,
+    # porque los modelos pequeños copian esa forma y devuelven la lista de indicadores.
+    assert '"type":"ip","value"' not in prompt.replace(" ", "")
+    assert "van DENTRO del objeto" in prompt
+    # El modo estricto existe y exige empezar por verdict
+    assert "MODO ESTRICTO" in ai_router.STRICT_ANALYST_SUFFIX
+    assert '{"verdict":' in ai_router.STRICT_ANALYST_SUFFIX
 
 
 # --------------------------------------------------------------------------- migración 5

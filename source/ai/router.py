@@ -143,20 +143,29 @@ Usa `coverage` con la cobertura de eventos/trozos recibida. Si la evidencia es i
 Responde EXCLUSIVAMENTE con UN único objeto JSON {...} (nunca un array [...]), sin texto antes/después ni vallas,
 con todos los campos anteriores (los de texto en español). Importante: `framework_similarity` DEBE ser un objeto
 {"matches": ["nombre"], "evidence": "texto"}, nunca un string suelto.
+Los elementos de `indicators`, `observed_evidence`, `mitre_details` e `ioc_candidates` van DENTRO del objeto:
+responder con un indicador suelto ({"type": "ip", ...}) o con una lista de indicadores como respuesta completa
+se rechaza. La respuesta correcta SIEMPRE empieza por {"verdict": ...}.
 
-EJEMPLO DE SALIDA (copia EXACTAMENTE esta forma de objeto; los valores son ejemplos, sustitúyelos por los reales):
+EJEMPLO DE FORMA (copia SOLO esta estructura; los valores son ejemplos, sustitúyelos por los reales;
+en tu respuesta rellena las listas que apliquen): 
 {"verdict":"recon","confidence":0.7,"campaign_type":"scanner_web","severity":"media","false_positive_risk":"bajo",
  "summary":"Una frase de resumen en español.",
  "narrative":"## Resumen\nTexto en Markdown con la explicación.",
- "indicators":[{"type":"ip","value":"1.2.3.4","role":"scanner","count":10,"confidence":0.8,"source":"logs","tags":["scanner_web"],"suggested_ioc":true}],
- "observed_evidence":[{"claim":"Afirmación concreta","evidence":"Dato y cifra que la sostiene","confidence":0.8,"source":"logs"}],
- "mitre_attack":["T1595"],"mitre_details":[{"id":"T1595","tactic":"Reconnaissance","evidence":"Dato que lo justifica"}],
+ "indicators":[],"observed_evidence":[],"mitre_attack":[],"mitre_details":[],
  "framework_similarity":{"matches":[],"evidence":""},
- "ioc_candidates":[{"type":"ip","value":"1.2.3.4","confidence":0.8,"reason":"Motivo"}],
- "hunting_ideas":["Comprobación concreta"],"recommended_actions":["Acción priorizada"],
- "limitations":["Limitación conocida"],"known_campaigns":[],"osint_findings":[],
- "osint_status":"skipped","coverage":{}}
-Si devuelves una lista [...] de indicadores en lugar de este objeto, la respuesta se rechaza."""
+ "ioc_candidates":[],"hunting_ideas":[],"recommended_actions":[],"limitations":[],
+ "known_campaigns":[],"osint_findings":[],"osint_status":"skipped","coverage":{}}
+Si devuelves una lista [...] o un elemento de las listas como respuesta, se rechaza."""
+
+STRICT_ANALYST_SUFFIX = """
+
+MODO ESTRICTO (la respuesta anterior no cumplió el contrato del analista):
+- Devuelve UN objeto con la forma EXACTA de "plantilla_respuesta" del mensaje del usuario.
+- Empieza obligatoriamente por {"verdict": ...}; las claves obligatorias son verdict, campaign_type,
+  severity, narrative y false_positive_risk.
+- NUNCA respondas con una lista [...] ni con un indicador suelto ({"type": "ip", ...}).
+- Si no puedes deducir algo, usa verdict "unknown" y rellena narrative con lo que sí consta."""
 
 TRIAGE_SYSTEM_PROMPT = """Eres un analista de ciberseguridad blue team senior. Recibirás el contexto
 agregado de una campaña detectada por un SIEM (JSON). Priorízala para triaje:
