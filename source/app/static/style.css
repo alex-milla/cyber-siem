@@ -637,3 +637,33 @@ td.path, td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; wh
 .route-arrow { color: var(--muted, #93a5b8); font-weight: bold; }
 .evidence-details { margin: .6rem 0; }
 .evidence-details > summary { cursor: pointer; margin-bottom: .35rem; }
+
+/* Ficha de campaña: sub-nav, tablas filtrables y fechas legibles (v0.0.0.19) */
+.campaign-nav {
+  position: sticky; top: .3rem; z-index: 40;
+  display: flex; flex-wrap: wrap; gap: .2rem;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: .3rem .4rem;
+  margin-bottom: 12px;
+}
+.campaign-nav a {
+  color: var(--muted); text-decoration: none;
+  font-size: .82rem; font-weight: 500;
+  padding: .18rem .6rem; border-radius: 4px;
+}
+.campaign-nav a:hover { background: var(--panel-2); color: var(--text); }
+.table-tools { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; margin: .25rem 0 .4rem; }
+.table-tools input[type="search"] {
+  background: var(--input-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 2px;
+  padding: .22rem .45rem; font-size: .8rem; font-family: inherit;
+  min-height: 28px; min-width: 200px;
+}
+.table-tools input[type="search"]:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(245, 130, 32, .3);
+}
+.table-toggle { white-space: nowrap; }
+table.data td.nowrap, table.data th.nowrap { white-space: nowrap; }

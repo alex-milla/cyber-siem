@@ -14,7 +14,7 @@ from app import sysinfo
 from app.auth import verify_password
 from app.create_admin import admin_exists, upsert_user
 from app.models import Campaign, Ioc, PollState, User
-from app.templating import render_markdown_safe
+from app.templating import fmt_dt_iso, render_markdown_safe
 from tests.conftest import utc
 from tests.web_fakes import build_web_env, event_row, kpis
 
@@ -301,7 +301,10 @@ def test_campaign_detail_construye_la_evidencia_una_vez(env):
     assert r.status_code == 200
     counts = [q for q, _ in env.ch.queries if q.startswith("SELECT count() FROM siem.events")]
     assert len(counts) == 1  # antes el contexto se calculaba dos veces (contexto + evidencia)
-    assert "Evidencia de la campaña" in r.text and "Contexto de la campaña" in r.text
+    assert "Evidencia de la campaña" in r.text
+    # v0.0.0.19: el contexto va fusionado dentro de la evidencia (sin sección propia)
+    assert "Distribución: ASNs, acciones WAF, países, métodos e IoCs" in r.text
+    assert 'id="contexto"' not in r.text
     assert "1.2.3.4" in r.text  # top atacantes desde la evidencia
     assert "/wp-login.php" in r.text
 
@@ -499,6 +502,19 @@ def test_render_markdown_safe_escapa_html():
     assert str(render_markdown_safe(None)) == ""
     assert "<img" not in str(render_markdown_safe("![x](https://evil.example/x.png)"))
     assert "<a " not in str(render_markdown_safe("[x](https://evil.example)"))
+
+
+def test_fmt_dt_iso_formatea_fechas_crudas_de_evidencia():
+    # ISO con Z y segundos (ClickHouse) -> legible en pantalla
+    assert fmt_dt_iso("2026-12-26T22:04:37Z") == "26 dic 2026, 22:04"
+    assert fmt_dt_iso("2026-12-26T22:04:37Z", with_seconds=True) == "26 dic 2026, 22:04:37"
+    # ISO con espacio, sin segundos
+    assert fmt_dt_iso("2026-12-26 22:04") == "26 dic 2026, 22:04"
+    assert fmt_dt_iso("2026-01-02T00:00:00Z") == "02 ene 2026, 00:00"
+    # Vacío y valores no ISO se respetan
+    assert fmt_dt_iso("") == "—" and fmt_dt_iso(None) == "—"
+    assert fmt_dt_iso("no-fecha") == "no-fecha"
+    assert fmt_dt_iso("13/13/2026T99:00:00Z") == "13/13/2026T99:00:00Z"
 
 
 def test_create_admin_upsert_user(env):

@@ -73,7 +73,10 @@ def test_ui_agentes_chat_y_guardado_ioc_por_rol(env):
     assert 'id="chat"' in html and "Chat de ampliación" in html
     # El chat está justo debajo de Resumen + Agentes IA, antes del análisis y resto de módulos
     assert html.index('id="agentes"') < html.index('id="chat"') < html.index('id="analisis"')
-    assert html.index('id="chat"') < html.index('id="indicadores"') < html.index('id="contexto"')
+    # v0.0.0.19: evidencia (con el contexto fusionado) antes del chat; sin sección #contexto
+    assert html.index('id="evidencia"') < html.index('id="chat"')
+    assert html.index('id="chat"') < html.index('id="indicadores"') < html.index('id="osint"')
+    assert 'id="contexto"' not in html
     assert "Agentes IA (a petición)" in html and "Extraer indicadores" in html
     assert "Buscar en campañas conocidas" in html and "Generar informe" in html
 

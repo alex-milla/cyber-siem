@@ -66,7 +66,8 @@ def test_detalle_campana_muestra_contexto_y_selector(env):
     r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
     text = r.text
-    assert "Contexto de la campaña" in text
+    # v0.0.0.19: el contexto se muestra fusionado dentro de la evidencia
+    assert "Distribución: ASNs, acciones WAF, países, métodos e IoCs" in text
     assert "Fuerza bruta contra wp-login" in text and "wp-login-bruteforce" in text
     assert "single_asn" in text and "AS9009" in text and "M247" in text
     assert "/wp-login.php" in text and "/xmlrpc.php" in text
@@ -94,7 +95,7 @@ def test_detalle_campana_sin_clickhouse_no_rompe(env):
     env.login("admin")
     r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
-    assert "ClickHouse no disponible: no se puede calcular el contexto" in r.text
+    assert "ClickHouse no disponible: no se pueden calcular la evidencia ni el contexto" in r.text
     assert "Resumen" in r.text and "Análisis IA" in r.text
 
     # Con ClickHouse pero fallo en la consulta: tampoco rompe
@@ -102,7 +103,7 @@ def test_detalle_campana_sin_clickhouse_no_rompe(env):
     env.ch.context_rows = None  # el fake lanzará AssertionError en la consulta de contexto
     r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
-    assert "No se ha podido calcular el contexto" in r.text
+    assert "No se ha podido calcular la evidencia detallada" in r.text
 
 
 def test_detalle_campana_antigua_sin_selectores_sigue_funcionando(env):
@@ -110,7 +111,7 @@ def test_detalle_campana_antigua_sin_selectores_sigue_funcionando(env):
     r = env.client.get(f"/campaigns/{env.campaigns['net']}")
     assert r.status_code == 200
     assert "Campaña" in r.text and "Resumen" in r.text
-    assert "No se ha podido calcular el contexto" in r.text  # fake sin filas de contexto
+    assert "No se ha podido calcular la evidencia detallada" in r.text  # fake sin filas de contexto
 
 
 def test_detalle_campana_muestra_evidencia_detallada(env):
@@ -162,6 +163,14 @@ def test_detalle_campana_muestra_evidencia_detallada(env):
     assert "Muestra de eventos crudos" in text
     assert 'name="type" value="path_pattern"' in text and 'name="type" value="user_agent"' in text
     assert 'name="type" value="ip"' in text and 'name="value" value="1.2.3.4"' in text
+    # v0.0.0.19: sub-nav de secciones, tablas filtrables y fechas legibles
+    assert 'class="campaign-nav"' in text and 'href="#analisis"' in text
+    assert "/static/campaign_tables.js" in text
+    assert 'data-table="ev-ips"' in text and 'data-table="ev-raw"' in text
+    assert "26 dic 2026, 22:00" in text  # first_seen humanizado (filtro dtiso)
+    assert "26 dic 2026, 22:02" in text  # evento crudo con segundos humanizado
+    # La sección "Contexto" antigua ya no existe (fusionada en Evidencia)
+    assert 'id="contexto"' not in text
 
 
 def test_detalle_campana_evidencia_degrada_si_clickhouse_falla(env):
@@ -170,13 +179,13 @@ def test_detalle_campana_evidencia_degrada_si_clickhouse_falla(env):
     env.login("admin")
     r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
-    assert "No se ha podido calcular el contexto" in r.text
+    assert "No se ha podido calcular la evidencia detallada" in r.text
     assert "Evidencia de la campaña" in r.text  # la sección existe aunque no haya datos
     # ClickHouse caído: mensaje específico de evidencia
     env.ch_available = False
     r = env.client.get(f"/campaigns/{cid}")
     assert r.status_code == 200
-    assert "ClickHouse no disponible: no se puede calcular la evidencia detallada" in r.text
+    assert "ClickHouse no disponible: no se pueden calcular la evidencia ni el contexto" in r.text
 
 
 def test_cli_deteccion_help_y_reglas_validas(tmp_path):

@@ -1,9 +1,16 @@
 {% extends "base.html" %}
 {% block title %}Campaña {{ campaign.id }}{% endblock %}
-{% macro indicator_table(items, empty_text='—') -%}
+{% macro table_tools(table_id, max_rows, placeholder='Filtrar…') -%}
+<div class="table-tools">
+  <input type="search" class="table-filter" data-table="{{ table_id }}" placeholder="{{ placeholder }}" aria-label="Filtrar tabla">
+  <button type="button" class="btn btn-sm table-toggle" data-table="{{ table_id }}" data-max="{{ max_rows }}" hidden></button>
+</div>
+{%- endmacro %}
+{% macro indicator_table(items, empty_text='—', table_id='', max_rows=25) -%}
   {% if items %}
+  {% if table_id %}{{ table_tools(table_id, max_rows, 'Filtrar indicadores…') }}{% endif %}
   <div class="table-wrap">
-    <table class="data">
+    <table class="data"{% if table_id %} id="{{ table_id }}"{% endif %}>
       <thead><tr><th>Tipo</th><th>Valor</th><th>Rol</th><th>Conteo</th><th>Conf.</th><th>Fuente</th><th>Acciones</th></tr></thead>
       <tbody>
         {% for ind in items %}
@@ -55,6 +62,14 @@
   </div>
 </section>
 {% endif %}
+
+<nav class="campaign-nav" aria-label="Secciones de la campaña">
+  <a href="#evidencia">Evidencia</a>
+  <a href="#chat">Chat</a>
+  <a href="#analisis">Análisis IA</a>
+  <a href="#indicadores">Indicadores</a>
+  <a href="#osint">OSINT</a>
+</nav>
 
 <div class="grid-2">
   <section class="card">
@@ -133,25 +148,35 @@
   </section>
 </div>
 
-<section class="card" id="evidencia" aria-label="Evidencia de la campaña">
+<section class="card" id="evidencia" aria-label="Evidencia y contexto de la campaña">
+  {% set ev_coverage = (evidence.get('coverage') or {}) if evidence else {} %}
+  {% set bucket_label = {'minute': 'minuto', 'hour': 'hora', 'day': 'día'}.get(ev_coverage.get('timeline_bucket', 'minute'), 'minuto') %}
   <h2>Evidencia de la campaña</h2>
   {% if evidence %}
-  <p class="muted small">Datos deterministas de ClickHouse para esta ventana (sin IA). {{ evidence.get('coverage', {}).get('events_sampled', 0) }} eventos crudos muestreados de {{ evidence.get('coverage', {}).get('events_total', 0) }} totales · {{ evidence.get('coverage', {}).get('ips_listed', 0) }} IPs listadas.</p>
+  <p class="muted small">Datos deterministas de ClickHouse para esta ventana (sin IA). {{ ev_coverage.get('events_sampled', 0) }} eventos crudos muestreados de {{ ev_coverage.get('events_total', 0) }} totales · {{ ev_coverage.get('sample_strategy', '—') }} · {{ ev_coverage.get('ips_listed', 0) }} IPs listadas · timeline por {{ bucket_label }}.</p>
+
+  <div class="ctx-grid">
+    <div><span class="kpi-label">Eventos</span><span class="mono">{{ evidence.events|num }}</span></div>
+    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ evidence.unique_ips|num }}</span></div>
+    <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ evidence.ips_type }}</span></div>
+    <div><span class="kpi-label">Ventana (UTC)</span><span class="mono small">{{ evidence.window }}</span></div>
+  </div>
 
   <h3>Top atacantes (IPs)</h3>
   {% if evidence.get('ips') %}
+  {{ table_tools('ev-ips', 20, 'Filtrar por IP, ASN o país…') }}
   <div class="table-wrap">
-    <table class="data">
+    <table class="data" id="ev-ips">
       <thead><tr><th>IP</th><th>ASN</th><th>País</th><th>Eventos</th><th>Primera vez</th><th>Última vez</th><th>Acciones</th></tr></thead>
       <tbody>
-        {% for r in evidence.get('ips', [])[:20] %}
+        {% for r in evidence.get('ips', []) %}
         <tr>
           <td class="mono">{{ r.get('ip', '') }}</td>
           <td class="small"><span class="badge tech-badge mono">{{ r.get('asn') or '—' }}</span> {{ r.get('asn_name') or '' }}</td>
           <td class="small">{{ r.get('country') or '—' }}</td>
           <td class="mono small">{{ r.get('count', 0) }}</td>
-          <td class="mono small">{{ r.get('first_seen') or '—' }}</td>
-          <td class="mono small">{{ r.get('last_seen') or '—' }}</td>
+          <td class="small nowrap">{{ r.get('first_seen')|dtiso if r.get('first_seen') else '—' }}</td>
+          <td class="small nowrap">{{ r.get('last_seen')|dtiso if r.get('last_seen') else '—' }}</td>
           <td class="nowrap">
             {% if can_edit and r.get('ip') %}
             <form method="post" action="/campaigns/{{ campaign.id }}/iocs" class="inline-form">
@@ -160,7 +185,7 @@
               <input type="hidden" name="value" value="{{ r.get('ip', '') }}">
               <button class="btn btn-sm" type="submit" title="Guardar esta IP en IoCs (fuente ai)">Guardar IoC</button>
             </form>
-            <a class="btn btn-sm" href="/events?ip={{ r.get('ip', '')|urlencode }}&amp;from={{ events_from }}&amp;to={{ events_to }}">Ver eventos</a>
+            <a class="btn btn-sm" title="Eventos de esa IP en los días de la campaña" href="/events?ip={{ r.get('ip', '')|urlencode }}&amp;from={{ events_from }}&amp;to={{ events_to }}">Ver eventos</a>
             {% else %}<span class="muted small">—</span>{% endif %}
           </td>
         </tr>
@@ -168,7 +193,6 @@
       </tbody>
     </table>
   </div>
-  {% if evidence.get('ips')|length > 20 %}<p class="muted small">Mostrando 20 de {{ evidence.get('ips')|length }} IPs listadas.</p>{% endif %}
   {% else %}<p class="muted small">Sin IPs en la muestra.</p>{% endif %}
 
   {% if attack_routes %}
@@ -181,7 +205,7 @@
         <span class="muted small">{{ route.get('asn_name') or '' }} · {{ route.get('events', 0) }} eventos</span></div>
       <div class="route-steps small">
         {% for step in route.get('steps', []) %}
-        <span class="route-step"><span class="mono">{{ step.get('path') }}</span><span class="muted"> ×{{ step.get('count', 1) }} · {{ step.get('first_seen') }}</span></span>{% if not loop.last %}<span class="route-arrow" aria-hidden="true">→</span>{% endif %}
+        <span class="route-step"><span class="mono">{{ step.get('path') }}</span><span class="muted"> ×{{ step.get('count', 1) }} · {{ step.get('first_seen')|dtiso if step.get('first_seen') else '' }}</span></span>{% if not loop.last %}<span class="route-arrow" aria-hidden="true">→</span>{% endif %}
         {% endfor %}
         {% if route.get('steps_total', 0) > route.get('steps', [])|length %}<span class="muted"> … ({{ route.get('steps_total') }} paths distintos)</span>{% endif %}
       </div>
@@ -196,11 +220,12 @@
       <div>
         <h3>Paths más pedidos</h3>
         {% if evidence.get('paths_detail') %}
+        {{ table_tools('ev-paths', 30, 'Filtrar paths…') }}
         <div class="table-wrap">
-          <table class="data">
+          <table class="data" id="ev-paths">
             <thead><tr><th>Path</th><th>Conteo</th>{% if can_edit %}<th>Acciones</th>{% endif %}</tr></thead>
             <tbody>
-              {% for pl in evidence.get('paths_detail', [])[:30] %}
+              {% for pl in evidence.get('paths_detail', []) %}
               <tr>
                 <td class="mono path small" title="{{ pl.get('path', '') }}">{{ pl.get('path', '') }}</td>
                 <td class="mono small">{{ pl.get('count', 0) }}</td>
@@ -224,11 +249,12 @@
       <div>
         <h3>User-Agents</h3>
         {% if evidence.get('user_agents_detail') %}
+        {{ table_tools('ev-uas', 20, 'Filtrar user-agents…') }}
         <div class="table-wrap">
-          <table class="data">
+          <table class="data" id="ev-uas">
             <thead><tr><th>User-Agent</th><th>Conteo</th>{% if can_edit %}<th>Acciones</th>{% endif %}</tr></thead>
             <tbody>
-              {% for ua in evidence.get('user_agents_detail', [])[:20] %}
+              {% for ua in evidence.get('user_agents_detail', []) %}
               <tr>
                 <td class="small path" title="{{ ua.get('user_agent', '') }}">{{ ua.get('user_agent', '') }}</td>
                 <td class="mono small">{{ ua.get('count', 0) }}</td>
@@ -253,10 +279,43 @@
   </details>
 
   <details class="evidence-details" open>
-    <summary><strong>Timeline de la campaña</strong></summary>
+    <summary><strong>Distribución: ASNs, acciones WAF, países, métodos e IoCs</strong></summary>
+    <div class="grid-2 ctx-sections">
+      <div>
+        <h3>Top ASNs</h3>
+        {% if evidence.get('asns') %}
+        <ul class="plain-list">
+          {% for a in evidence.get('asns', [])[:20] %}<li><span class="badge tech-badge mono">{{ a.get('asn') }}</span> {{ a.get('name') or '—' }} <span class="muted small">· {{ a.get('ips', 0) }} IPs · {{ a.get('events', 0)|num }} eventos</span></li>{% endfor %}
+        </ul>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Acciones WAF</h3>
+        {% if evidence.get('waf_actions') %}
+        <p>{% for action, n in evidence.get('waf_actions', {}).items() %}<span class="badge action-badge">{{ action }}: {{ n|num }}</span> {% endfor %}</p>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Países</h3>
+        {% if evidence.get('geo') %}
+        <p>{% for c, n in evidence.get('geo', {}).items() %}<span class="badge">{{ c }}: {{ n|num }}</span> {% endfor %}</p>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Métodos</h3>
+        <p>{% if evidence.get('methods') %}{% for m in evidence.get('methods', []) %}<span class="badge mono">{{ m }}</span> {% endfor %}{% else %}<span class="muted">—</span>{% endif %}</p>
+      </div>
+      <div>
+        <h3>IoCs coincidados</h3>
+        <p>{% if evidence.get('ioc_matches') %}{% for m in evidence.get('ioc_matches', []) %}<span class="badge ioc-badge">{{ m }}</span> {% endfor %}{% else %}<span class="muted">ninguno</span>{% endif %}</p>
+        {% if evidence.get('related_events_same_tenant_other_zones') %}
+        <h3>Mismas IPs en otras zonas del tenant</h3>
+        <ul class="plain-list small">{% for r in evidence.get('related_events_same_tenant_other_zones', []) %}<li class="mono">{{ zone_domains.get(r.zone_id, r.zone_id) }}: {{ r.events|num }} eventos</li>{% endfor %}</ul>
+        {% endif %}
+      </div>
+    </div>
+  </details>
+
+  <details class="evidence-details" open>
+    <summary><strong>Timeline de la campaña</strong> (por {{ bucket_label }})</summary>
     {% if evidence.get('timeline') %}
-    <div id="campaign-timeline-chart" class="chart" aria-label="Eventos por minuto"></div>
+    <div id="campaign-timeline-chart" class="chart" aria-label="Eventos por {{ bucket_label }}"></div>
     <script type="application/json" id="campaign-timeline-data">{{ evidence.get('timeline')|tojson }}</script>
+    <script type="application/json" id="campaign-timeline-meta">{"bucket": "{{ ev_coverage.get('timeline_bucket', 'minute') }}"}</script>
     {% else %}<p class="muted small">Sin puntos de timeline.</p>{% endif %}
   </details>
 
@@ -277,17 +336,18 @@
   {% if evidence.get('campaign_history') %}
   <details class="evidence-details" open>
     <summary><strong>Historial 90 días de las top IPs en otras zonas del tenant</strong></summary>
+    {{ table_tools('ev-history', 30, 'Filtrar historial…') }}
     <div class="table-wrap">
-      <table class="data">
+      <table class="data" id="ev-history">
         <thead><tr><th>Zona</th><th>IP</th><th>Eventos</th><th>Primera vez</th><th>Última vez</th></tr></thead>
         <tbody>
-          {% for h in evidence.get('campaign_history', [])[:30] %}
+          {% for h in evidence.get('campaign_history', []) %}
           <tr>
             <td class="small">{{ h.get('domain') or h.get('zone_id') }}</td>
             <td class="mono small">{{ h.get('ip', '') }}</td>
             <td class="mono small">{{ h.get('count', 0) }}</td>
-            <td class="mono small">{{ h.get('first_seen') or '—' }}</td>
-            <td class="mono small">{{ h.get('last_seen') or '—' }}</td>
+            <td class="small nowrap">{{ h.get('first_seen')|dtiso if h.get('first_seen') else '—' }}</td>
+            <td class="small nowrap">{{ h.get('last_seen')|dtiso if h.get('last_seen') else '—' }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -298,15 +358,15 @@
 
   {% if evidence.get('raw_events') %}
   <details class="evidence-details">
-    <summary><strong>Muestra de eventos crudos</strong> (últimos 50 de {{ evidence.get('raw_events')|length }})</summary>
+    <summary><strong>Muestra de eventos crudos</strong> ({{ evidence.get('raw_events')|length }} eventos; {{ ev_coverage.get('sample_strategy', '—') }})</summary>
+    {{ table_tools('ev-raw', 50, 'Filtrar eventos crudos…') }}
     <div class="table-wrap">
-      <table class="data">
+      <table class="data" id="ev-raw">
         <thead><tr><th>Hora (UTC)</th><th>IP</th><th>País</th><th>Path</th><th>User-Agent</th><th>Action</th><th>Rule</th></tr></thead>
         <tbody>
           {% for ev in (evidence.get('raw_events') or [])|sort(attribute='datetime', reverse=true) %}
-          {% if loop.index <= 50 %}
           <tr>
-            <td class="mono small">{{ ev.get('datetime') or '—' }}</td>
+            <td class="small nowrap">{{ ev.get('datetime')|dtiso(true) if ev.get('datetime') else '—' }}</td>
             <td class="mono small">{{ ev.get('ip', '') }}</td>
             <td class="small">{{ ev.get('country') or '—' }}</td>
             <td class="mono path small" title="{{ ev.get('path', '') }}">{{ ev.get('path', '') }}</td>
@@ -314,7 +374,6 @@
             <td class="small">{{ ev.get('action') or '—' }}</td>
             <td class="small mono">{{ ev.get('rule_id') or '—' }}</td>
           </tr>
-          {% endif %}
           {% endfor %}
         </tbody>
       </table>
@@ -328,6 +387,50 @@
   {% if evidence.get('warnings') %}
   <p class="alert alert-error small">Avisos de la evidencia: {{ evidence.get('warnings')|join(' · ') }}</p>
   {% endif %}
+  {% elif context %}
+  {# Evidencia detallada no disponible, pero el contexto base sí: mostrar agregados #}
+  <p class="alert alert-error small">{{ evidence_error or 'La evidencia detallada no está disponible; se muestran los agregados del contexto.' }}</p>
+  <div class="ctx-grid">
+    <div><span class="kpi-label">Eventos</span><span class="mono">{{ context.events|num }}</span></div>
+    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ context.unique_ips|num }}</span></div>
+    <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ context.ips_type }}</span></div>
+    <div><span class="kpi-label">Ventana (UTC)</span><span class="mono small">{{ context.window }}</span></div>
+  </div>
+  <details class="evidence-details" open>
+    <summary><strong>Distribución: ASNs, acciones WAF, países, métodos e IoCs</strong></summary>
+    <div class="grid-2 ctx-sections">
+      <div>
+        <h3>Top ASNs</h3>
+        {% if context.top_asns %}
+        <ul class="plain-list">
+          {% for a in context.top_asns %}<li><span class="badge tech-badge mono">{{ a.asn }}</span> {{ a.name or '—' }} <span class="muted small">· {{ a.ips }} IPs</span></li>{% endfor %}
+        </ul>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Acciones WAF</h3>
+        {% if context.waf_actions %}
+        <p>{% for action, n in context.waf_actions.items() %}<span class="badge action-badge">{{ action }}: {{ n|num }}</span> {% endfor %}</p>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Países</h3>
+        {% if context.geo %}
+        <p>{% for c, n in context.geo.items() %}<span class="badge">{{ c }}: {{ n|num }}</span> {% endfor %}</p>
+        {% else %}<p class="muted">—</p>{% endif %}
+        <h3>Métodos</h3>
+        <p>{% if context.methods %}{% for m in context.methods %}<span class="badge mono">{{ m }}</span> {% endfor %}{% else %}<span class="muted">—</span>{% endif %}</p>
+      </div>
+      <div>
+        <h3>Paths más pedidos</h3>
+        <ul class="plain-list mono small">{% for p in context.paths %}<li>{{ p }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
+        <h3>User-Agents</h3>
+        <ul class="plain-list small">{% for ua in context.user_agents %}<li>{{ ua }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
+        <h3>IoCs coincidados</h3>
+        <p>{% if context.ioc_matches %}{% for m in context.ioc_matches %}<span class="badge ioc-badge">{{ m }}</span> {% endfor %}{% else %}<span class="muted">ninguno</span>{% endif %}</p>
+        {% if context.related_events_same_tenant_other_zones %}
+        <h3>Mismas IPs en otras zonas del tenant</h3>
+        <ul class="plain-list small">{% for r in context.related_events_same_tenant_other_zones %}<li class="mono">{{ zone_domains.get(r.zone_id, r.zone_id) }}: {{ r.events|num }} eventos</li>{% endfor %}</ul>
+        {% endif %}
+      </div>
+    </div>
+  </details>
   {% elif evidence_error %}
   <p class="muted">{{ evidence_error }}</p>
   {% else %}
@@ -440,12 +543,12 @@
 
   {% if payload.get('ioc_candidates') %}
   <h3>IoCs candidatos (guardado manual)</h3>
-  {{ indicator_table(ioc_candidate_rows, 'Sin candidatos.') }}
+  {{ indicator_table(ioc_candidate_rows, 'Sin candidatos.', table_id='an-ioc-cand', max_rows=15) }}
   {% endif %}
 
   {% if payload.get('indicators') %}
   <h3>Indicadores del informe</h3>
-  {{ indicator_table(payload.get('indicators', []), 'Sin indicadores.') }}
+  {{ indicator_table(payload.get('indicators', []), 'Sin indicadores.', table_id='an-indicators', max_rows=20) }}
   {% endif %}
 
   {% if payload.get('mitre_details') %}
@@ -474,8 +577,9 @@
   </ul>
   {% endif %}
   {% if payload.get('osint_findings') %}
+  {{ table_tools('an-osint-findings', 20, 'Filtrar hallazgos…') }}
   <div class="table-wrap">
-    <table class="data">
+    <table class="data" id="an-osint-findings">
       <thead><tr><th>Indicador</th><th>Hallazgo</th><th>Campaña conocida</th><th>Verificado</th><th>Fuente</th></tr></thead>
       <tbody>
         {% for f in payload.get('osint_findings', []) %}
@@ -520,7 +624,7 @@
     {% if extractor.payload.get('coverage') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total', 0) }} trozos{% endif %}
     {% if extractor.payload.get('coverage', {}).get('events_sampled') is not none %} · {{ extractor.payload.get('coverage', {}).get('events_sampled', 0) }} eventos muestreados{% endif %}
   </p>
-  {{ indicator_table(extractor.payload.get('indicators', []), 'El extractor no devolvió indicadores.') }}
+  {{ indicator_table(extractor.payload.get('indicators', []), 'El extractor no devolvió indicadores.', table_id='ind-extractor', max_rows=25) }}
   {% if extractor.payload.get('behaviors') %}
   <h3>Comportamiento observado</h3>
   <ul class="actions-list small">
@@ -562,8 +666,9 @@
     </ul>
     {% endif %}
     {% if osint.payload.get('findings') %}
+    {{ table_tools('osint-findings', 20, 'Filtrar hallazgos OSINT…') }}
     <div class="table-wrap">
-      <table class="data">
+      <table class="data" id="osint-findings">
         <thead><tr><th>Indicador</th><th>Resumen</th><th>Campaña</th><th>Verificado</th><th>Fuente</th></tr></thead>
         <tbody>
           {% for f in osint.payload.get('findings', []) %}
@@ -586,57 +691,10 @@
   {% endif %}
 </section>
 
-<section class="card" id="contexto" aria-label="Contexto de la campaña">
-  <h2>Contexto de la campaña</h2>
-  {% if context %}
-  <div class="ctx-grid">
-    <div><span class="kpi-label">Eventos</span><span class="mono">{{ context.events|num }}</span></div>
-    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ context.unique_ips|num }}</span></div>
-    <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ context.ips_type }}</span></div>
-    <div><span class="kpi-label">Ventana</span><span class="mono small">{{ context.window }}</span></div>
-  </div>
-  <div class="grid-2 ctx-sections">
-    <div>
-      <h3>Top ASNs</h3>
-      {% if context.top_asns %}
-      <ul class="plain-list">
-        {% for a in context.top_asns %}<li><span class="badge tech-badge mono">{{ a.asn }}</span> {{ a.name or '—' }} <span class="muted small">· {{ a.ips }} IPs</span></li>{% endfor %}
-      </ul>
-      {% else %}<p class="muted">—</p>{% endif %}
-      <h3>Acciones WAF</h3>
-      {% if context.waf_actions %}
-      <p>{% for action, n in context.waf_actions.items() %}<span class="badge action-badge">{{ action }}: {{ n|num }}</span> {% endfor %}</p>
-      {% else %}<p class="muted">—</p>{% endif %}
-      <h3>Países</h3>
-      {% if context.geo %}
-      <p>{% for c, n in context.geo.items() %}<span class="badge">{{ c }}: {{ n|num }}</span> {% endfor %}</p>
-      {% else %}<p class="muted">—</p>{% endif %}
-      <h3>Métodos</h3>
-      <p>{% if context.methods %}{% for m in context.methods %}<span class="badge mono">{{ m }}</span> {% endfor %}{% else %}<span class="muted">—</span>{% endif %}</p>
-    </div>
-    <div>
-      <h3>Paths más pedidos</h3>
-      <ul class="plain-list mono small">{% for p in context.paths %}<li>{{ p }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
-      <h3>User-Agents</h3>
-      <ul class="plain-list small">{% for ua in context.user_agents %}<li>{{ ua }}</li>{% else %}<li class="muted">—</li>{% endfor %}</ul>
-      <h3>IoCs coincididos</h3>
-      <p>{% if context.ioc_matches %}{% for m in context.ioc_matches %}<span class="badge ioc-badge">{{ m }}</span> {% endfor %}{% else %}<span class="muted">ninguno</span>{% endif %}</p>
-      {% if context.related_events_same_tenant_other_zones %}
-      <h3>Mismas IPs en otras zonas del tenant</h3>
-      <ul class="plain-list small">{% for r in context.related_events_same_tenant_other_zones %}<li class="mono">{{ zone_domains.get(r.zone_id, r.zone_id) }}: {{ r.events|num }} eventos</li>{% endfor %}</ul>
-      {% endif %}
-    </div>
-  </div>
-  {% elif context_error %}
-  <p class="muted">{{ context_error }}</p>
-  {% else %}
-  <p class="muted">Sin contexto disponible.</p>
-  {% endif %}
-</section>
-
 {% endblock %}
 {% block scripts %}
 <script src="/static/ai_job.js" defer></script>
 <script src="/static/echarts.min.js" defer></script>
+<script src="/static/campaign_tables.js" defer></script>
 <script src="/static/campaign_chart.js" defer></script>
 {% endblock %}

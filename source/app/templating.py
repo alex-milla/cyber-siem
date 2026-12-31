@@ -96,6 +96,37 @@ def fmt_dt_short(value: Any) -> str:
     return str(value)
 
 
+_MESES_CORTOS = ("ene", "feb", "mar", "abr", "may", "jun",
+                 "jul", "ago", "sep", "oct", "nov", "dic")
+_ISO_STRING_RE = re.compile(
+    r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?)?"
+)
+
+
+def fmt_dt_iso(value: Any, with_seconds: bool = False) -> str:
+    """ISO-8601 ('2026-12-26T22:04:37Z') -> '26 dic 2026, 22:04' (o con segundos).
+
+    Para las fechas crudas que llegan de la evidencia de campaña (strings ISO de
+    ClickHouse) y deben leerse claro en pantalla. Si no parsea, se devuelve tal
+    cual (no se pierde información).
+    """
+    if value is None or value == "":
+        return "—"
+    m = _ISO_STRING_RE.match(str(value).strip().replace("Z", ""))
+    if not m:
+        return str(value)
+    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    hh = int(m.group(4) or 0)
+    mm = int(m.group(5) or 0)
+    ss = int(m.group(6) or 0)
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return str(value)
+    out = f"{day:02d} {_MESES_CORTOS[month - 1]} {year}, {hh:02d}:{mm:02d}"
+    if with_seconds:
+        out += f":{ss:02d}"
+    return out
+
+
 def fmt_int(value: Any) -> str:
     try:
         return f"{int(value):,}".replace(",", ".")
@@ -201,6 +232,7 @@ def render(
 
 templates.env.filters["dt"] = fmt_dt
 templates.env.filters["dt_short"] = fmt_dt_short
+templates.env.filters["dtiso"] = fmt_dt_iso
 templates.env.filters["num"] = fmt_int
 templates.env.filters["md"] = render_markdown_safe
 templates.env.globals["ROLE_LABELS"] = ROLE_LABELS

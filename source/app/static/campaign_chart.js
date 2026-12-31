@@ -1,6 +1,9 @@
-// Gráfico de la ficha de campaña: eventos por minuto (ECharts, datos embebidos).
+// Gráfico de la ficha de campaña: eventos por minuto/hora/día (ECharts, datos embebidos).
 (function () {
   "use strict";
+
+  var MESES = ["ene", "feb", "mar", "abr", "may", "jun",
+               "jul", "ago", "sep", "oct", "nov", "dic"];
 
   function cssVar(name, fallback) {
     var value = "";
@@ -8,7 +11,19 @@
     return (value || "").trim() || fallback;
   }
 
-  function buildOption(points) {
+  // '2026-12-26T22:04:00Z' -> '26 dic 22:04' (o '26 dic' para bucket de día)
+  function fmtLabel(value, bucket) {
+    var m = String(value || "").replace("T", " ").replace("Z", "");
+    var parts = m.slice(0, 10).split("-");
+    var time = m.slice(11, 16);
+    if (parts.length !== 3) return String(value);
+    var month = parseInt(parts[1], 10);
+    var label = parseInt(parts[2], 10) + " " + (MESES[month - 1] || parts[1]);
+    if (bucket === "day") return label;
+    return label + " " + time;
+  }
+
+  function buildOption(points, bucket) {
     return {
       backgroundColor: "transparent",
       color: [cssVar("--chart-1", "#f58220")],
@@ -18,7 +33,7 @@
         borderColor: cssVar("--border", "#33475b"),
         textStyle: { color: cssVar("--text", "#dfe7ef") }
       },
-      grid: { left: 56, right: 20, top: 28, bottom: 52 },
+      grid: { left: 56, right: 20, top: 28, bottom: 56 },
       xAxis: {
         type: "category",
         data: points.map(function (p) { return p.label; }),
@@ -40,8 +55,15 @@
 
   document.addEventListener("DOMContentLoaded", function () {
     var dataEl = document.getElementById("campaign-timeline-data");
+    var metaEl = document.getElementById("campaign-timeline-meta");
     var el = document.getElementById("campaign-timeline-chart");
     if (!dataEl || !el || typeof window.echarts === "undefined") return;
+
+    var bucket = "minute";
+    try {
+      var meta = JSON.parse(metaEl ? (metaEl.textContent || "{}") : "{}");
+      if (meta && meta.bucket) bucket = String(meta.bucket);
+    } catch (e) { bucket = "minute"; }
 
     var points = [];
     try {
@@ -49,9 +71,7 @@
       if (Array.isArray(raw)) {
         points = raw.map(function (item) {
           var minute = String((item && item.minute) || "");
-          // Formato esperado: 2026-12-26T22:00:00Z (o con espacio)
-          var label = minute.replace("T", " ").slice(11, 16) || minute;
-          return { label: label, count: Number((item && item.count) || 0) };
+          return { label: fmtLabel(minute, bucket), count: Number((item && item.count) || 0) };
         });
       }
     } catch (e) {
@@ -59,8 +79,8 @@
     }
     if (!points.length) return;
     var chart = window.echarts.init(el);
-    chart.setOption(buildOption(points));
+    chart.setOption(buildOption(points, bucket));
     window.addEventListener("resize", function () { chart.resize(); });
-    document.addEventListener("siem:theme", function () { chart.setOption(buildOption(points)); });
+    document.addEventListener("siem:theme", function () { chart.setOption(buildOption(points, bucket)); });
   });
 })();

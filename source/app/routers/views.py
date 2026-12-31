@@ -481,7 +481,7 @@ def _render_campaign_detail(
     attack_routes: list[dict[str, Any]] = []
     if ch is None:
         context_error = "ClickHouse no disponible: no se puede calcular el contexto de la campaña."
-        evidence_error = "ClickHouse no disponible: no se puede calcular la evidencia detallada."
+        evidence_error = "ClickHouse no disponible: no se pueden calcular la evidencia ni el contexto de la campaña."
     else:
         from detection import correlation as detection_correlation
 
