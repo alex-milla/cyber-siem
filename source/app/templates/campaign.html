@@ -154,6 +154,16 @@
   <h2>Evidencia de la campaña</h2>
   {% if evidence %}
   <p class="muted small">Datos deterministas de ClickHouse para esta ventana (sin IA). {{ ev_coverage.get('events_sampled', 0) }} eventos crudos muestreados de {{ ev_coverage.get('events_total', 0) }} totales · {{ ev_coverage.get('sample_strategy', '—') }} · {{ ev_coverage.get('ips_listed', 0) }} IPs listadas · timeline por {{ bucket_label }}.</p>
+  <div class="export-links">
+    <span class="muted small">Descargar:</span>
+    <a class="btn btn-sm" title="Evidencia completa en JSON" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='evidencia', format='json') }}">Evidencia (JSON)</a>
+    <a class="btn btn-sm" title="Top atacantes en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='ips', format='csv') }}">IPs (CSV)</a>
+    <a class="btn btn-sm" title="Paths con conteos en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='paths', format='csv') }}">Paths (CSV)</a>
+    <a class="btn btn-sm" title="User-Agents con conteos en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='user_agents', format='csv') }}">User-Agents (CSV)</a>
+    <a class="btn btn-sm" title="Timeline en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='timeline', format='csv') }}">Timeline (CSV)</a>
+    <a class="btn btn-sm" title="Muestra de eventos crudos en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='eventos', format='csv') }}">Eventos crudos (CSV)</a>
+    <a class="btn btn-sm" title="Historial 90 días en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='historial', format='csv') }}">Historial 90 días (CSV)</a>
+  </div>
 
   <div class="ctx-grid">
     <div><span class="kpi-label">Eventos</span><span class="mono">{{ evidence.events|num }}</span></div>
@@ -442,6 +452,12 @@
   <h2>Chat de ampliación del análisis</h2>
   <p class="muted small">Hilo append-only: las respuestas nuevas se añaden al final y nunca modifican el informe ni los mensajes anteriores. Si una respuesta contradice o matiza algo previo, se marca como «Corrección/Matiz».</p>
   {% if chat_messages %}
+  <div class="export-links">
+    <span class="muted small">Descargar:</span>
+    <a class="btn btn-sm" title="Transcripción del hilo en Markdown" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='chat', format='md') }}">Transcripción (MD)</a>
+  </div>
+  {% endif %}
+  {% if chat_messages %}
   <div class="chat-thread">
     {% for m in chat_messages %}
     <article class="chat-msg chat-{{ m.role }}" id="msg-{{ m.id }}">
@@ -494,6 +510,11 @@
   {% if payload.get('analysis_fallback') %}
   <div class="alert alert-error small"><strong>Informe generado automáticamente (respaldo).</strong> El agente analista IA no devolvió un JSON válido; este informe se ha construido con la evidencia de logs, extracción y OSINT. Motivo: <code>{{ payload.get('fallback_reason') or '—' }}</code></div>
   {% endif %}
+  <div class="export-links">
+    <span class="muted small">Descargar informe:</span>
+    <a class="btn btn-sm" title="Informe en Markdown" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='md') }}">Markdown</a>
+    <a class="btn btn-sm" title="Informe en JSON" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='json') }}">JSON</a>
+  </div>
   {% if payload.get('summary') %}<p class="report-summary"><strong>{{ payload.get('summary') }}</strong></p>{% endif %}
   <dl class="kv">
     <dt>Veredicto</dt><dd><span class="badge verdict-badge">{{ payload.get('verdict', analysis.verdict) }}</span> <span class="muted">(confianza {{ '%.0f'|format((payload.get('confidence', analysis.confidence) or 0) * 100) }}%)</span></dd>
@@ -624,6 +645,13 @@
     {% if extractor.payload.get('coverage') %} · {{ extractor.payload.get('coverage', {}).get('chunks_ok', 0) }}/{{ extractor.payload.get('coverage', {}).get('chunks_total', 0) }} trozos{% endif %}
     {% if extractor.payload.get('coverage', {}).get('events_sampled') is not none %} · {{ extractor.payload.get('coverage', {}).get('events_sampled', 0) }} eventos muestreados{% endif %}
   </p>
+  {% if extractor.payload.get('status') == 'ok' %}
+  <div class="export-links">
+    <span class="muted small">Descargar:</span>
+    <a class="btn btn-sm" title="Indicadores extraídos en CSV" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='indicadores', format='csv') }}">Indicadores (CSV)</a>
+    <a class="btn btn-sm" title="Artefacto del extractor en JSON" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='indicadores', format='json') }}">JSON</a>
+  </div>
+  {% endif %}
   {{ indicator_table(extractor.payload.get('indicators', []), 'El extractor no devolvió indicadores.', table_id='ind-extractor', max_rows=25) }}
   {% if extractor.payload.get('behaviors') %}
   <h3>Comportamiento observado</h3>

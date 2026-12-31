@@ -13,8 +13,8 @@ from datetime import date, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from sqlmodel import Session, func, select
 
 from app import queries, sysinfo, updater
@@ -862,6 +862,115 @@ def campaign_set_status(
     session.commit()
     qs = scope.qs()
     return RedirectResponse(f"/campaigns/{campaign_id}{qs}", status_code=303)
+
+
+# --------------------------------------------------------------------------- exportación de campaña
+
+
+def _latest_artifact(session: Session, campaign_id: str, agent_id: str) -> AgentArtifact | None:
+    return session.exec(
+        select(AgentArtifact)
+        .where(AgentArtifact.campaign_id == campaign_id, AgentArtifact.agent_id == agent_id)
+        .order_by(AgentArtifact.created_at.desc(), AgentArtifact.id.desc())
+    ).first()
+
+
+@router.get("/campaigns/{campaign_id}/export")
+def campaign_export(
+    campaign_id: str,
+    dataset: str = "",
+    format_: str = Query("", alias="format"),
+    tenant: str = "",
+    zone: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    """Descarga determinista de datos de la campaña (CSV/JSON/MD), ámbito validado."""
+    from app import exports as app_exports
+
+    scope, campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    spec = app_exports.DATASETS.get((dataset or "").strip())
+    if spec is None:
+        raise HTTPException(status_code=400, detail=f"Dataset de exportación no válido: {dataset or '—'}")
+    fmt = (format_ or "").strip() or spec["formats"][0]
+    if fmt not in spec["formats"]:
+        raise HTTPException(status_code=400, detail=f"Formato no válido para «{dataset}»: {fmt or '—'}")
+
+    if spec["requires"] == "evidencia":
+        if ch is None:
+            raise HTTPException(status_code=503, detail="ClickHouse no disponible: no se pueden exportar los datos de la campaña.")
+        try:
+            from detection import correlation as detection_correlation
+
+            evidence = detection_correlation.build_campaign_evidence(
+                campaign_id, session=session, ch=ch, max_events=600
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("campaign_export: no se pudo construir la evidencia de %s", campaign_id)
+            raise HTTPException(status_code=503, detail="No se ha podido calcular la evidencia de la campaña en ClickHouse.")
+        if fmt == "json":
+            text = (app_exports.evidence_json(evidence) if dataset == "evidencia"
+                    else app_exports.evidence_dataset_json(dataset, evidence))
+        else:
+            text = app_exports.evidence_csv(dataset, evidence)
+    elif spec["requires"] == "extractor":
+        art = _latest_artifact(session, campaign_id, "extractor_indicadores")
+        payload: dict[str, Any] = {}
+        if art is not None:
+            try:
+                parsed = json.loads(art.payload or "{}")
+                payload = parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                payload = {}
+        if not payload.get("indicators"):
+            raise HTTPException(status_code=404, detail="Sin extracción de indicadores todavía: ejecuta antes «Extraer indicadores» o «Analizar con IA».")
+        text = app_exports.indicators_csv(payload) if fmt == "csv" else app_exports.indicators_json(payload)
+    elif spec["requires"] == "analisis":
+        analysis = session.exec(
+            select(AiAnalysis)
+            .where(AiAnalysis.campaign_id == campaign_id)
+            .order_by(AiAnalysis.created_at.desc(), AiAnalysis.id.desc())
+        ).first()
+        if analysis is None:
+            raise HTTPException(status_code=404, detail="Sin análisis IA todavía: usa «Analizar con IA» antes de exportar el informe.")
+        try:
+            parsed = json.loads(analysis.payload)
+            payload = parsed if isinstance(parsed, dict) else {}
+        except (TypeError, ValueError):
+            payload = {}
+        meta = scope.zone_meta()
+        zone_meta = meta.get(campaign.zone_id) or {"domain": campaign.zone_id, "tenant": "", "color": ""}
+        if fmt == "md":
+            text = app_exports.analysis_markdown(
+                campaign=campaign, domain=zone_meta["domain"], tenant_name=zone_meta["tenant"],
+                payload=payload, provider=analysis.provider, model=analysis.model,
+                created_at=analysis.created_at,
+            )
+        else:
+            text = app_exports.analysis_json(payload)
+    else:  # chat
+        messages: list[dict[str, Any]] = []
+        for msg in session.exec(
+            select(CampaignChatMessage)
+            .where(CampaignChatMessage.campaign_id == campaign_id)
+            .order_by(CampaignChatMessage.id.asc())
+        ).all():
+            messages.append({
+                "id": msg.id, "role": msg.role, "content": msg.content,
+                "author": msg.author_username, "provider": msg.provider, "model": msg.model,
+                "created_at": msg.created_at, "correction_of": msg.correction_of_id,
+            })
+        meta = scope.zone_meta()
+        zone_meta = meta.get(campaign.zone_id) or {"domain": campaign.zone_id, "tenant": "", "color": ""}
+        text = app_exports.chat_markdown(campaign=campaign, domain=zone_meta["domain"], messages=messages)
+
+    filename = f"{campaign_id}_{dataset}.{fmt}"
+    return Response(
+        content=text,
+        media_type=app_exports.MEDIA_TYPES[fmt],
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 # --------------------------------------------------------------------------- IoCs

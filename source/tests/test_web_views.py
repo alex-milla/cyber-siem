@@ -1,6 +1,7 @@
 """Tests de las vistas y APIs de la consola: eventos, stats, campañas, IoCs y usuarios."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from sqlmodel import Session, select
 from app import sysinfo
 from app.auth import verify_password
 from app.create_admin import admin_exists, upsert_user
-from app.models import Campaign, Ioc, PollState, User
+from app.models import Campaign, CampaignChatMessage, Ioc, PollState, User
 from app.templating import fmt_dt_iso, render_markdown_safe
 from tests.conftest import utc
 from tests.web_fakes import build_web_env, event_row, kpis
@@ -289,6 +290,26 @@ def test_campaign_detail_con_analisis_y_aislamiento(env):
     assert r.status_code == 200 and "Sin análisis IA todavía" in r.text
 
 
+def test_exports_csv_escapa_comas_comillas_y_bom():
+    from app import exports
+
+    text = exports.csv_text(
+        ["col_a", "col_b"],
+        [["con,coma", 'con "comillas"'], ["normal", 3], [None, "linea1\nlinea2"]],
+    )
+    assert text.startswith("\ufeff")
+    assert '"con,coma"' in text
+    assert '"con ""comillas"""' in text
+    assert '"linea1\nlinea2"' in text
+    # JSON de evidencia con dataset concreto mantiene las claves mínimas
+    data = json.loads(exports.evidence_dataset_json("ips", {
+        "campaign_id": "cmp-1", "zone": "example.com", "window": "w",
+        "coverage": {"events_total": 5}, "ips": [{"ip": "1.2.3.4"}],
+    }))
+    assert data["ips"] == [{"ip": "1.2.3.4"}] and data["coverage"]["events_total"] == 5
+    assert data["campaign_id"] == "cmp-1" and "raw_events" not in data
+
+
 def test_campaign_detail_construye_la_evidencia_una_vez(env):
     """v0.0.0.18: una sola pasada de evidencia por render y «Contexto» alimentado de ella."""
     env.ch.fake_campaign_support = True
@@ -307,6 +328,109 @@ def test_campaign_detail_construye_la_evidencia_una_vez(env):
     assert 'id="contexto"' not in r.text
     assert "1.2.3.4" in r.text  # top atacantes desde la evidencia
     assert "/wp-login.php" in r.text
+
+
+# --------------------------------------------------------------------------- exportación de campaña (v0.0.0.20)
+
+
+def _export(env, cid, dataset, format=None, **params):
+    qs = {**params}
+    if format:
+        qs["format"] = format
+    return env.client.get(f"/campaigns/{cid}/export", params={"dataset": dataset, **qs})
+
+
+def test_campaign_export_csv_y_json_con_ambito(env):
+    env.ch.fake_campaign_support = True
+    env.ch.event_rows = [
+        event_row(_today_at(env, 7), "zone-net", ip="1.2.3.4", path="/wp-login.php", action="block"),
+        event_row(_today_at(env, 8), "zone-net", ip="5.6.7.8", path="/wp-admin.php", action="challenge"),
+    ]
+    env.login("analyst")
+    r = _export(env, env.campaigns["net"], "ips", "csv")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/csv")
+    assert "attachment" in r.headers.get("content-disposition", "")
+    assert f'filename="{env.campaigns["net"]}_ips.csv"' in r.headers.get("content-disposition", "")
+    body = r.text
+    assert body.startswith("﻿")  # BOM UTF-8 para Excel
+    assert "ip,asn,asn_name,country,count,first_seen,last_seen" in body
+    assert "1.2.3.4" in body and "5.6.7.8" in body
+
+    # JSON de un dataset concreto: claves mínimas + datos
+    r = _export(env, env.campaigns["net"], "ips", "json")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("application/json")
+    data = r.json()
+    assert data["ips"] and data["campaign_id"] == env.campaigns["net"]
+    assert "coverage" in data
+
+    # Evidencia completa en JSON (incluye crudos y coverage)
+    r = _export(env, env.campaigns["net"], "evidencia", "json")
+    assert r.status_code == 200
+    ev = r.json()
+    assert ev["campaign_id"] == env.campaigns["net"] and ev["raw_events"] and ev["ips"]
+
+    # Otro dataset: eventos crudos en CSV con todas las columnas
+    r = _export(env, env.campaigns["net"], "eventos", "csv")
+    assert r.status_code == 200
+    assert "datetime,ip,asn,asn_name,country,method,path,user_agent,status,action,rule_id" in r.text
+
+    # Sin formato: usa el primero admitido (csv)
+    r = _export(env, env.campaigns["net"], "paths")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+
+    # Aislamiento: un cliente de otro tenant no puede exportar la campaña
+    env.login("client")
+    assert _export(env, env.campaigns["net"], "ips", "csv").status_code == 404
+
+
+def test_campaign_export_errores_de_parametros_y_sin_datos(env):
+    env.login("admin")
+    # Dataset o formato no válidos
+    assert _export(env, env.campaigns["net"], "inventado", "csv").status_code == 400
+    assert _export(env, env.campaigns["net"], "ips", "md").status_code == 400
+    # Sin ClickHouse: 503 para datasets de evidencia
+    env.ch_available = False
+    r = _export(env, env.campaigns["net"], "ips", "csv")
+    assert r.status_code == 503 and "ClickHouse no disponible" in r.text
+    env.ch_available = True
+    # Informe sin análisis: 404 con mensaje accionable
+    r = _export(env, env.campaigns["cli"], "informe", "md")
+    assert r.status_code == 404 and "Analizar con IA" in r.text
+    # Indicadores sin extractor: 404 con mensaje accionable
+    r = _export(env, env.campaigns["cli"], "indicadores", "csv")
+    assert r.status_code == 404 and "Extraer indicadores" in r.text
+
+
+def test_campaign_export_informe_md_y_chat_md(env):
+    env.login("analyst")
+    cid = env.campaigns["net"]  # tiene AiAnalysis del fixture
+    r = _export(env, cid, "informe", "md")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/markdown")
+    assert f'filename="{cid}_informe.md"' in r.headers.get("content-disposition", "")
+    md = r.text
+    assert f"# Informe de campaña {cid}" in md
+    assert "alexmilla.net" in md and "**Veredicto:** brute_force" in md
+    assert "## Narrativa" in md and "**fuerza bruta**" in md
+    assert "- Bloquear ASN en el WAF" in md
+    assert "unsloth/qwen3-32b" in md
+
+    # JSON del informe = payload tal cual
+    r = _export(env, cid, "informe", "json")
+    assert r.status_code == 200 and r.json()["verdict"] == "brute_force"
+
+    # Chat vacío: transcripción con nota (200)
+    r = _export(env, cid, "chat", "md")
+    assert r.status_code == 200 and "todavía no hay preguntas" in r.text
+
+    # Con mensajes: transcripción con autor, contenido y correcciones
+    with Session(env.engine) as s:
+        s.add(CampaignChatMessage(campaign_id=cid, role="user", author_username="analyst",
+                                  content="¿Qué IPs participaron?", created_at=_today_at(env, 9)))
+        s.commit()
+    r = _export(env, cid, "chat", "md")
+    assert r.status_code == 200
+    assert "¿Qué IPs participaron?" in r.text and "### #1" in r.text and "analyst" in r.text
 
 
 def test_campaign_cambio_de_estado_y_permisos(env):

@@ -667,3 +667,5 @@ td.path, td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; wh
 }
 .table-toggle { white-space: nowrap; }
 table.data td.nowrap, table.data th.nowrap { white-space: nowrap; }
+.export-links { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; margin: .3rem 0 .7rem; }
+.export-links .btn { margin: 0; }

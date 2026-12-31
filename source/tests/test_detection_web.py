@@ -169,6 +169,10 @@ def test_detalle_campana_muestra_evidencia_detallada(env):
     assert 'data-table="ev-ips"' in text and 'data-table="ev-raw"' in text
     assert "26 dic 2026, 22:00" in text  # first_seen humanizado (filtro dtiso)
     assert "26 dic 2026, 22:02" in text  # evento crudo con segundos humanizado
+    # v0.0.0.20: botones de exportación (evidencia, informe y datasets)
+    assert f'export?tenant={env.tenant_a}&amp;dataset=evidencia&amp;format=json' in text
+    assert f'export?tenant={env.tenant_a}&amp;dataset=ips&amp;format=csv' in text
+    assert f'export?tenant={env.tenant_a}&amp;dataset=eventos&amp;format=csv' in text
     # La sección "Contexto" antigua ya no existe (fusionada en Evidencia)
     assert 'id="contexto"' not in text
 
