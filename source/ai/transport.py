@@ -304,6 +304,15 @@ def extract_json_block(text: str) -> Any:
 # --------------------------------------------------------------------------- errores accionables
 
 
+def is_timeout_or_context_error(exc: BaseException | str) -> bool:
+    """True si el error es de tiempo agotado o de fin de contexto (se puede reintentar partiendo)."""
+    low = str(exc).lower()
+    return any(token in low for token in (
+        "timeout", "timed out", "exceed_context_size", "context length", "context size",
+        "too long", "n_ctx", "fin de contexto", "maximum context length", "no cabe en la ventana",
+    ))
+
+
 def friendly_http_error(status: int, raw_text: str = "", data: Any = None, provider: str = "") -> str:
     """Traduce un error HTTP a un mensaje accionable (nunca propaga HTML crudo)."""
     raw = raw_text or ""

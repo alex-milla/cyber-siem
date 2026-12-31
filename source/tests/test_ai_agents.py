@@ -896,3 +896,117 @@ def test_migracion_6_anade_max_input_tokens_y_repair_attempts(tmp_path):
         assert inputs["local"] == 8192 and inputs["cloud"] == 0
         assert conn.exec_driver_sql("SELECT repair_attempts FROM llm_call_log").scalar() == 0
     assert migrations.apply_migrations(eng) == []
+
+
+# --------------------------------------------------------------------------- robustez v0.0.0.17
+
+
+def test_osint_deriva_candidatos_de_la_evidencia_si_extraccion_vacia(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=True)
+    ch = EvidenceFakeCH(25)
+    calls: list[dict] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        assert task == "osint_campania"
+        calls.append(json.loads(user))
+        return _result(OsintReport(status="ok", queries=["q"], findings=[], known_campaigns=[],
+                                   summary="nada relevante", limitations=[]), tool=True)
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        vacio = agents.save_artifact(s, "cmp-1", "extractor_indicadores", {
+            "status": "ok", "indicators": [], "behaviors": [], "evidence": [], "limitations": [],
+        }, provider="unsloth-local", model="qwen")
+        art = agents.run_osint("cmp-1", session=s, ch=ch, extraction_artifact=vacio,
+                               allow_unavailable=False)
+        payload = json.loads(art.payload)
+        assert payload["status"] == "ok" and payload["provider"] == "unsloth-local"
+        assert len(calls) == 1
+        cands = calls[0]["indicators"]
+        values = {c["value"] for c in cands}
+        assert "1.2.3.4" in values and "5.6.7.8" in values
+        assert "/wp-config.php.bak" in values and "ARTEX/1.0" in values
+        assert any(c["type"] == "asn" for c in cands)
+        assert all(c["confidence"] == 0.6 and c["suggested_ioc"] is False for c in cands)
+
+
+def test_osint_sin_candidatos_ni_evidencia_guarda_skipped_sin_lanzar(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=True)
+    with Session(eng) as s:
+        vacio = agents.save_artifact(s, "cmp-1", "extractor_indicadores", {
+            "status": "ok", "indicators": [], "behaviors": [], "evidence": [], "limitations": [],
+        })
+        # Botón OSINT (allow_unavailable=False) sin candidatos ni evidencia: skipped, no AiError
+        art = agents.run_osint("cmp-1", session=s, ch=EvidenceFakeCH(0), evidence={},
+                               extraction_artifact=vacio, allow_unavailable=False)
+        payload = json.loads(art.payload)
+        assert payload["status"] == "skipped"
+        assert "Sin indicadores candidatos" in payload["reason"]
+        # Extractor con error: tampoco lanza desde el botón
+        err = agents.save_error_artifact(s, "cmp-1", "extractor_indicadores", "sin JSON")
+        art2 = agents.run_osint("cmp-1", session=s, ch=EvidenceFakeCH(0), evidence={},
+                                extraction_artifact=err, allow_unavailable=False)
+        payload2 = json.loads(art2.payload)
+        assert payload2["status"] == "skipped" and "Extracción falló" in payload2["reason"]
+
+
+def test_extractor_reintenta_partido_por_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path, context_tokens=4096, web_search=False)
+    ch = EvidenceFakeCH(25)
+    calls: list[dict] = []
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        payload = json.loads(user)
+        calls.append(payload)
+        if "events" not in payload:
+            return _result(ChunkExtraction(behaviors=["agregados"], indicators=[]))
+        if not payload.get("split"):
+            raise AiError("El modelo en local superó el timeout de 120 s (ReadTimeout)")
+        n = len(payload.get("events") or [])
+        return _result(ChunkExtraction(
+            indicators=[Indicator(type="ip", value="1.2.3.4", count=n,
+                                  confidence=0.8, suggested_ioc=True)],
+            behaviors=["ok"], evidence=[]))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        art = agents.run_extractor("cmp-1", session=s, ch=ch)
+        payload = json.loads(art.payload)
+        assert payload["status"] == "ok"
+        cov = payload["coverage"]
+        assert cov["splits"] == 1 and cov["chunks_failed"] == 0
+        assert cov["chunks_ok"] == cov["chunks_total"]
+        split_calls = [c for c in calls if c.get("split")]
+        assert {c["split"] for c in split_calls} == {"a", "b"}
+        assert any("reintenta partido en 2" in w for w in payload["warnings"])
+        ip = next(i for i in payload["indicators"] if i["value"] == "1.2.3.4")
+        assert ip["count"] == 25  # las dos mitades conservan sus eventos
+
+
+def test_text_pipeline_reintenta_partido_por_timeout(monkeypatch):
+    calls: list[str] = []
+
+    def fake_chain(profiles, task, system, user, **kwargs):
+        calls.append(user)
+        if user.startswith("PARCIALES:"):
+            return {"text": "fusion-final"}
+        if "(parte a)" in user:
+            return {"text": "A"}
+        if "(parte b)" in user:
+            return {"text": "B"}
+        raise registry._ai_error("El modelo en local superó el timeout de 60 s")
+
+    monkeypatch.setattr(registry, "_call_chain_once", fake_chain)
+    res = registry._run_text_pipeline(
+        [], "consulta_adhoc", system="sys", parts=["línea de contexto\n" * 120],
+        part_header=None, temperature=0.1, think=False, session=None, on_progress=None,
+        should_stop=None,
+    )
+    assert res["text"] == "fusion-final"
+    pipe = res["pipeline"]
+    assert pipe["splits"] == 1 and pipe["failed"] == 0 and pipe["parts"] == 1
+    assert any("reintenta partida en 2" in w for w in pipe["warnings"])
+    assert len(calls) == 4  # 1 fallo + 2 mitades + 1 fusión

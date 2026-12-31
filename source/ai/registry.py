@@ -35,6 +35,7 @@ from ai.transport import (
     estimate_tokens,
     extract_json_block,
     is_public_provider,
+    is_timeout_or_context_error,
     known_context_window,
     strip_thinking,
     window_fit,
@@ -837,10 +838,13 @@ def _run_text_pipeline(
     progress_cb: Any = None,
 ) -> dict[str, Any]:
     """Map-reduce de texto para contextos que no caben en la ventana del modelo."""
+    from ai import chunker
+
     total_parts = len(parts)
     partials: list[str] = []
     warnings: list[str] = []
     failed = 0
+    splits = 0
     calls = 0
     header_tpl = part_header or "Parte {i}/{n} del contexto."
 
@@ -852,21 +856,44 @@ def _run_text_pipeline(
                 except Exception:  # noqa: BLE001
                     pass
 
+    def map_part(part_text: str, idx: int, sub: str = "") -> str:
+        nonlocal calls
+        header = header_tpl.format(i=idx, n=total_parts, total=total_parts,
+                                   parte_num=idx, parte_total=total_parts)
+        if sub:
+            header = f"{header} (parte {sub})"
+        res = _call_chain_once(
+            profiles, task, system, f"{header}\n\n{part_text}", temperature=temperature, think=think,
+            mode="text", validators=None, session=session, max_tokens_cap=part_max_tokens,
+        )
+        calls += 1
+        return str(res["text"])
+
     for idx, part in enumerate(parts, start=1):
         if should_stop is not None and should_stop():
             raise _ai_error("Trabajo de IA cancelado.")
-        header = header_tpl.format(i=idx, n=total_parts, total=total_parts, parte_num=idx, parte_total=total_parts)
-        user_text = f"{header}\n\n{part}"
         try:
-            res = _call_chain_once(
-                profiles, task, system, user_text, temperature=temperature, think=think,
-                mode="text", validators=None, session=session, max_tokens_cap=part_max_tokens,
-            )
-            partials.append(str(res["text"]))
-            calls += 1
+            partials.append(map_part(part, idx))
         except Exception as exc:  # noqa: BLE001 - una parte fallida no para el pipeline
-            failed += 1
-            warnings.append(f"Parte {idx}/{total_parts} falló: {exc}")
+            halves = chunker.split_text_half(part) if is_timeout_or_context_error(exc) else []
+            if halves:
+                # Reintento único partiendo la parte en dos (timeout / fin de contexto).
+                splits += 1
+                warnings.append(f"Parte {idx}/{total_parts} falló ({exc}); se reintenta partida en 2")
+                sub_ok = 0
+                for label, sub_text in zip(("a", "b"), halves):
+                    if should_stop is not None and should_stop():
+                        raise _ai_error("Trabajo de IA cancelado.")
+                    try:
+                        partials.append(map_part(sub_text, idx, sub=label))
+                        sub_ok += 1
+                    except Exception as exc2:  # noqa: BLE001
+                        warnings.append(f"Parte {idx}{label} falló: {exc2}")
+                if not sub_ok:
+                    failed += 1
+            else:
+                failed += 1
+                warnings.append(f"Parte {idx}/{total_parts} falló: {exc}")
         emit(idx, total_parts, "partes")
 
     if not partials:
@@ -900,7 +927,8 @@ def _run_text_pipeline(
         partials = merged
     return {
         "text": partials[0],
-        "pipeline": {"used": True, "parts": total_parts, "failed": failed, "calls": calls, "warnings": warnings},
+        "pipeline": {"used": True, "parts": total_parts, "failed": failed, "splits": splits,
+                     "calls": calls, "warnings": warnings},
         "clipped": False, "notice": "",
     }
 

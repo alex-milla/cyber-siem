@@ -165,6 +165,26 @@ def test_provider_errores_http_y_respuesta_vacia():
         p3.chat("s", "u", "m", 0.1)
 
 
+def test_provider_resuelve_modelo_inexistente_y_reintenta(monkeypatch):
+    monkeypatch.setenv("LLM_503_RETRY_DELAY", "0")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            seen.append("GET models")
+            return httpx.Response(200, json={"data": [{"id": "modelo-real"}]})
+        body = json.loads(request.content)
+        seen.append(f"POST {body['model']}")
+        if body["model"] == "modelo-malo":
+            return httpx.Response(404, json={"error": {"message": "Model not found"}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    p = AiProvider("local", {"base_url": "http://ia.local:8888/v1", "retry_delay": 0}, http_client=client)
+    assert p.chat("sys", "user", "modelo-malo", 0.1) == '{"ok": true}'
+    assert seen == ["POST modelo-malo", "GET models", "POST modelo-real"]
+
+
 def test_extract_json_tolera_vallas_y_texto_alrededor():
     raw = '```json\n{"verdict": "recon"}\n```'
     assert _extract_json(raw) == {"verdict": "recon"}

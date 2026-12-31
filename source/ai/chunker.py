@@ -125,6 +125,29 @@ def split_text(text: str, budget_tokens: int) -> list[str]:
     return _split_block(raw)
 
 
+def split_text_half(text: str, min_chars: int = 800) -> list[str]:
+    """Parte un texto en dos mitades por un separador natural (una sola división).
+
+    Devuelve [] si el texto es demasiado corto para dividirlo con sentido.
+    """
+    raw = str(text or "").strip()
+    if len(raw) < max(2, int(min_chars)):
+        return []
+    mid = len(raw) // 2
+    cut = -1
+    for sep in ("\n\n", "\n", ". ", " "):
+        pos = raw.rfind(sep, 0, mid)
+        if pos >= max(1, len(raw) // 4):
+            cut = pos + len(sep)
+            break
+    if cut <= 0 or cut >= len(raw) - 1:
+        cut = mid
+    left, right = raw[:cut].strip(), raw[cut:].strip()
+    if not left or not right:
+        return []
+    return [left, right]
+
+
 def pack_text_blocks(blocks: Iterable[str], budget_tokens: int, *, separator: str = "\n\n") -> list[str]:
     """Empaqueta bloques de texto ya troceados en trozos que caben en el presupuesto."""
     budget = max(64, int(budget_tokens))

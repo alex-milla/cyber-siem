@@ -22,7 +22,7 @@ from typing import Any, Callable
 from sqlmodel import select
 
 from ai import chunker, registry
-from ai.transport import is_public_provider
+from ai.transport import is_public_provider, is_timeout_or_context_error
 from ai.schemas import (
     CampaignAnalysis,
     ChatReply,
@@ -400,6 +400,48 @@ def save_error_artifact(
     return save_artifact(session, campaign_id, agent_id, payload)
 
 
+def _split_extraction_chunk(chunk: dict[str, Any]) -> list[dict[str, Any]]:
+    """Parte un trozo fallido en dos mitades (una sola vez) para reintentar por timeout/contexto."""
+    kind = chunk.get("kind")
+    if kind == "events":
+        events = list(chunk.get("events") or [])
+        if len(events) < 2:
+            return []
+        mid = len(events) // 2
+        return [
+            {**chunk, "events": events[:mid], "split": "a"},
+            {**chunk, "events": events[mid:], "split": "b"},
+        ]
+    if kind == "aggregates":
+        agg = dict(chunk.get("aggregates") or {})
+        first: dict[str, Any] = {}
+        second: dict[str, Any] = {}
+        splittable = False
+        for key, value in agg.items():
+            if isinstance(value, list) and len(value) >= 2:
+                mid = len(value) // 2
+                first[key] = value[:mid]
+                second[key] = value[mid:]
+                splittable = True
+            else:
+                first[key] = value
+                second[key] = value
+        if not splittable:
+            return []
+        return [
+            {**chunk, "aggregates": first, "split": "a"},
+            {**chunk, "aggregates": second, "split": "b"},
+        ]
+    if kind == "aggregates_text":
+        halves = chunker.split_text_half(str(chunk.get("text") or ""))
+        if len(halves) == 2:
+            return [
+                {**chunk, "text": halves[0], "split": "a"},
+                {**chunk, "text": halves[1], "split": "b"},
+            ]
+    return []
+
+
 def run_extractor(
     campaign_id: str,
     *,
@@ -429,34 +471,71 @@ def run_extractor(
     parts: list[ChunkExtraction] = []
     warnings: list[str] = []
     failed = 0
+    ok_chunks = 0
+    splits = 0
     provider = model = ""
     calls = 0
     repair_attempts = 0
+
+    def _call_chunk(payload: dict[str, Any]) -> dict[str, Any]:
+        user_text = json.dumps(payload, ensure_ascii=False)
+        return _run_json_task(
+            "extraccion_indicadores", system, user_text, ChunkExtraction,
+            session=session, config=config, max_tokens_cap=512, should_stop=should_stop,
+        )
+
+    def _accept(res: dict[str, Any]) -> None:
+        nonlocal provider, model, repair_attempts, calls
+        parts.append(res["validated"])  # type: ignore[arg-type]
+        provider = str(res.get("provider") or provider)
+        model = str(res.get("model") or model)
+        repair_attempts += int(res.get("repair_attempts", 0) or 0)
+        calls += 1
+
     for idx, chunk in enumerate(chunks, start=1):
         _check_stop(should_stop)
         _emit(progress_cb, "extrayendo", idx - 1, total, 10 + int(45 * (idx - 1) / max(1, total)))
         chunk_payload = dict(chunk)
         chunk_payload["chunk_index"] = idx
         chunk_payload["chunk_total"] = total
-        user_text = json.dumps(chunk_payload, ensure_ascii=False)
         try:
-            res = _run_json_task(
-                "extraccion_indicadores", system, user_text, ChunkExtraction,
-                session=session, config=config, max_tokens_cap=512, should_stop=should_stop,
-            )
-            parts.append(res["validated"])  # type: ignore[arg-type]
-            provider = str(res.get("provider") or provider)
-            model = str(res.get("model") or model)
-            repair_attempts += int(res.get("repair_attempts", 0) or 0)
-            calls += 1
+            _accept(_call_chunk(chunk_payload))
+            ok_chunks += 1
         except Exception as exc:  # noqa: BLE001 - un trozo fallido no para el resto
-            failed += 1
-            warnings.append(f"Trozo {idx}/{total} falló: {type(exc).__name__}: {exc}")
-            logger.warning("extractor %s trozo %d/%d falló: %s", campaign_id, idx, total, exc)
+            halves = _split_extraction_chunk(chunk) if is_timeout_or_context_error(exc) else []
+            if halves:
+                # Reintento único partiendo el trozo en dos (timeout / fin de contexto).
+                splits += 1
+                warnings.append(
+                    f"Trozo {idx}/{total} falló ({type(exc).__name__}: {exc}); se reintenta partido en 2"
+                )
+                sub_ok = 0
+                for half in halves:
+                    _check_stop(should_stop)
+                    half_payload = dict(half)
+                    half_payload["chunk_index"] = idx
+                    half_payload["chunk_total"] = total
+                    try:
+                        _accept(_call_chunk(half_payload))
+                        sub_ok += 1
+                    except Exception as exc2:  # noqa: BLE001
+                        warnings.append(
+                            f"Trozo {idx}/{half.get('split', '?')} falló: {type(exc2).__name__}: {exc2}"
+                        )
+                        logger.warning("extractor %s trozo %d/%s falló: %s", campaign_id, idx,
+                                       half.get("split", "?"), exc2)
+                if sub_ok:
+                    ok_chunks += 1
+                else:
+                    failed += 1
+            else:
+                failed += 1
+                warnings.append(f"Trozo {idx}/{total} falló: {type(exc).__name__}: {exc}")
+                logger.warning("extractor %s trozo %d/%d falló: %s", campaign_id, idx, total, exc)
         _emit(progress_cb, "extrayendo", idx, total, 10 + int(45 * idx / max(1, total)))
     coverage = dict(ev.get("coverage") or {})
     coverage.update({
-        "chunks_total": total, "chunks_ok": calls, "chunks_failed": failed,
+        "chunks_total": total, "chunks_ok": ok_chunks, "chunks_failed": failed, "splits": splits,
         "truncated_chunks": any(c.get("kind") == "truncated" for c in chunks),
     })
     if not parts:
@@ -512,6 +591,35 @@ def _osint_candidates(extraction: dict[str, Any], evidence: dict[str, Any]) -> l
         })
         if len(out) >= OSINT_MAX_INDICATORS:
             break
+    if out:
+        return out
+    # Sin indicadores del extractor: derivar candidatos de la evidencia de la campaña
+    # para que OSINT funcione aunque la extracción haya fallado o vuelto vacía.
+    def _push(kind: str, value: Any, role: str, count: Any) -> None:
+        text = str(value or "").strip()
+        key = (kind, text.lower())
+        if not text or key in seen or len(out) >= OSINT_MAX_INDICATORS:
+            return
+        seen.add(key)
+        try:
+            n = int(count or 0)
+        except (TypeError, ValueError):
+            n = 0
+        out.append({"type": kind, "value": text[:500], "role": role, "count": n,
+                    "confidence": 0.6, "suggested_ioc": False})
+
+    for item in (evidence.get("ips") or [])[:OSINT_MAX_INDICATORS]:
+        if isinstance(item, dict):
+            _push("ip", item.get("ip") or item.get("client_ip") or "", "top_ip", item.get("count"))
+    for item in (evidence.get("paths_detail") or [])[:8]:
+        if isinstance(item, dict):
+            _push("path", item.get("path") or "", "top_path", item.get("count"))
+    for item in (evidence.get("user_agents_detail") or [])[:5]:
+        if isinstance(item, dict):
+            _push("user_agent", item.get("user_agent") or "", "top_user_agent", item.get("count"))
+    for item in (evidence.get("asns") or [])[:5]:
+        if isinstance(item, dict):
+            _push("asn", item.get("asn") or "", "top_asn", item.get("events") or item.get("ips"))
     return out
 
 
@@ -535,11 +643,11 @@ def run_osint(
     extraction = artifact_payload(art)
 
     def _skip_artifact(reason: str) -> Any:
+        # «Sin candidatos» nunca rompe el job (ni desde el botón): se guarda el
+        # artefacto skipped con el motivo y la UI lo muestra en la tarjeta OSINT.
         payload = {"status": "skipped", "reason": reason,
                    "queries": [], "findings": [], "known_campaigns": [], "summary": "",
                    "limitations": ["No hay indicadores que buscar."], "provider": "", "model": ""}
-        if not allow_unavailable:
-            raise registry._ai_error(reason)
         return save_artifact(session, campaign_id, "osint_web", payload)
 
     # Si el extractor ya falló en el pipeline no se reintenta: OSINT queda skipped con el motivo real.

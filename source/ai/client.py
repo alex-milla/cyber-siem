@@ -53,6 +53,14 @@ class ProviderError(RuntimeError):
     """Error de comunicación o de formato con un proveedor IA."""
 
 
+def _is_model_not_found_error(exc: BaseException) -> bool:
+    low = str(exc).lower()
+    return any(tok in low for tok in (
+        "model not found", "invalid model", "model_not_found", "unknown model",
+        "does not exist", "no existe en el proveedor",
+    ))
+
+
 def _env_key(env_name: str) -> str:
     raw = os.environ.get(env_name or "", "") if env_name else ""
     return "" if raw.strip() in ("", "change_me") else raw.strip()
@@ -359,6 +367,27 @@ class AiProvider:
                     self.base_url = saved
         return self._chat_openai(system, user, model, temperature, json_mode, max_tokens, think)
 
+    def _resolve_real_model(self, exc: Exception, model: str) -> str:
+        """Ante «model not found», consulta la lista de modelos y devuelve el sugerido."""
+        if not _is_model_not_found_error(exc):
+            return ""
+        try:
+            cfg = {
+                "provider": self.provider,
+                "api_url": self.base_url,
+                "model": self.model or model,
+                "api_key": self.api_key,
+                "api_key_env": self.api_key_env,
+            }
+            listed = list_provider_models(
+                cfg, http_client=self.http, timeout=min(15.0, max(5.0, self.timeout)),
+            )
+            suggested = str(listed.get("suggested") or "")
+        except Exception as exc2:  # noqa: BLE001 - la resolución nunca oculta el error original
+            logger.info("proveedor %s: no se pudo resolver el modelo real: %s", self.name, exc2)
+            return ""
+        return "" if not suggested or suggested == model else suggested
+
     # -- API pública --------------------------------------------------------
 
     def chat(
@@ -371,9 +400,19 @@ class AiProvider:
     ) -> str:
         """Envía la conversación y devuelve el texto limpio (sin razonamiento)."""
         model = model or self.model or DEFAULT_MODELS.get(self.provider, "")
-        content, reasoning, finish = self._dispatch(
-            system, user, model, temperature, json_mode, self.max_tokens, self.think
-        )
+        try:
+            content, reasoning, finish = self._dispatch(
+                system, user, model, temperature, json_mode, self.max_tokens, self.think
+            )
+        except ProviderError as exc:
+            resolved = self._resolve_real_model(exc, model)
+            if not resolved:
+                raise
+            logger.info("proveedor %s: el modelo %r no existe; reintento con %r", self.name, model, resolved)
+            model = resolved
+            content, reasoning, finish = self._dispatch(
+                system, user, model, temperature, json_mode, self.max_tokens, self.think
+            )
         clean, thinking = strip_thinking(content, reasoning)
         if not clean.strip() and (thinking or finish == "length") and not self.allow_length_empty:
             # Reintento único sin razonamiento y con más presupuesto de salida
