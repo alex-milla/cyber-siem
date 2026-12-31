@@ -419,6 +419,21 @@ def test_campaign_export_informe_md_y_chat_md(env):
     r = _export(env, cid, "informe", "json")
     assert r.status_code == 200 and r.json()["verdict"] == "brute_force"
 
+    # HTML autónomo del informe (se abre en el navegador, CSS inline, sin recursos externos)
+    r = _export(env, cid, "informe", "html")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert "inline" in r.headers.get("content-disposition", "")
+    html_text = r.text
+    assert "<!doctype html>" in html_text and "Informe de campaña" in html_text
+    assert "brute_force" in html_text and "T1110" in html_text
+    assert "<h2>Narrativa</h2>" in html_text and "fuerza bruta" in html_text
+    assert "<h2>Acciones recomendadas</h2>" in html_text
+    assert "<script" not in html_text and "https://" not in html_text  # sin JS ni recursos externos
+
+    # PDF: sin weasyprint en el venv de desarrollo debe degradar a 503 accionable
+    r = _export(env, cid, "informe", "pdf")
+    assert r.status_code == 503 and "PDF no disponible" in r.text
+
     # Chat vacío: transcripción con nota (200)
     r = _export(env, cid, "chat", "md")
     assert r.status_code == 200 and "todavía no hay preguntas" in r.text

@@ -40,6 +40,10 @@ tasks:
   chat_campania:
     chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-small-latest"]
     temperature: 0.3
+  informe_a_medida:
+    # Informe de campaña con instrucciones libres del analista (texto Markdown)
+    chain: ["unsloth-local:sergiogmn/Qwen4-35B-A3B-Cyber", "mistral-publico:mistral-small-latest"]
+    temperature: 0.3
   resumen_informe:
     chain: ["orin:LFM3-1.7B", "unsloth-local:Qwen3.8-27B"]
     temperature: 0.3

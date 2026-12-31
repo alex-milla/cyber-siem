@@ -38,6 +38,7 @@ MAX_CHUNKS = 60
 MAX_CHAT_QUESTION_LENGTH = 2000
 MAX_CHAT_LOGS = 60
 OSINT_MAX_INDICATORS = 30
+MAX_CUSTOM_INSTRUCTIONS = 4000
 
 AGENTS_CATALOG: list[dict[str, Any]] = [
     {
@@ -59,6 +60,13 @@ AGENTS_CATALOG: list[dict[str, Any]] = [
         "label": "Generar informe",
         "description": "Sintetiza toda la evidencia en un informe estructurado para analistas (indicadores, MITRE, acciones, limitaciones).",
         "task": "analisis_profundo",
+        "uses_search": False,
+    },
+    {
+        "id": "informe_personalizado",
+        "label": "Informe a medida",
+        "description": "Genera un informe Markdown siguiendo tus instrucciones libres (destinatario, formato, qué incluir u omitir) con la evidencia de la campaña.",
+        "task": "informe_a_medida",
         "uses_search": False,
     },
 ]
@@ -1137,6 +1145,81 @@ def analyze_campaign(
     return analysis
 
 
+# --------------------------------------------------------------------------- agente informe a medida
+
+
+def clean_custom_instructions(instructions: Any) -> str:
+    """Valida y normaliza las instrucciones del informe a medida."""
+    text = str(instructions or "").strip()
+    if not text:
+        raise AgentError("Escribe las instrucciones para el informe a medida.")
+    if len(text) > MAX_CUSTOM_INSTRUCTIONS:
+        raise AgentError(
+            f"Las instrucciones son demasiado largas (máximo {MAX_CUSTOM_INSTRUCTIONS} caracteres)."
+        )
+    return text
+
+
+def run_custom_report(
+    campaign_id: str,
+    instructions: str,
+    *,
+    session: Any,
+    ch: Any,
+    config: dict[str, Any] | None = None,
+    progress_cb: Callable[..., Any] | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> Any:
+    """Genera un informe Markdown a medida con las instrucciones del analista (v0.0.0.21).
+
+    Reutiliza el payload compacto del analista (evidencia + extracción + OSINT)
+    y la tarea de texto libre `informe_a_medida` (sin contrato JSON: el entregable
+    es Markdown). El informe queda en un artefacto `informe_personalizado`.
+    """
+    from ai import router as ai_router
+
+    instructions = clean_custom_instructions(instructions)
+    ev = _get_evidence(campaign_id, session, ch)
+    extraction_art = latest_artifact(session, campaign_id, "extractor_indicadores")
+    extraction = artifact_payload(extraction_art) if extraction_art is not None else {}
+    osint_art = latest_artifact(session, campaign_id, "osint_web")
+    osint = artifact_payload(osint_art) if osint_art is not None else None
+    system = ai_router.CUSTOM_REPORT_SYSTEM_PROMPT
+    budget = _task_input_budget(session, "informe_a_medida", system, 2000)
+
+    def build(caps: dict[str, int] | None = None) -> dict[str, Any]:
+        payload = _compact_analyst_payload(ev, extraction, osint, caps)
+        payload["task"] = "informe_a_medida (sigue las INSTRUCCIONES; entrega SOLO Markdown, no JSON)"
+        payload["instrucciones"] = instructions
+        return payload
+
+    user_text = _fit_payload(build(), budget, build)
+    _emit(progress_cb, "redactando informe a medida", 0, 1, 40)
+    res = ai_router.run_text_task(
+        "informe_a_medida", system, user_text,
+        parts=[user_text], part_header="EVIDENCIA DE LA CAMPAÑA (parte {i}/{n}):",
+        progress_cb=progress_cb, should_stop=should_stop,
+    )
+    report_md = str(res.get("text") or "").strip()
+    if not report_md:
+        raise registry._ai_error("El informe a medida quedó vacío; revisa las instrucciones e inténtalo de nuevo.")
+    payload = {
+        "status": "ok",
+        "instructions": instructions,
+        "report_md": report_md,
+        "coverage": ev.get("coverage") or {},
+        "limitations": list(ev.get("limitations") or []),
+        "warnings": ([str(res.get("notice"))] if res.get("notice") else [])
+                     + list(ev.get("warnings") or []),
+        "provider": str(res.get("provider") or ""), "model": str(res.get("model") or ""),
+    }
+    _emit(progress_cb, "redactando informe a medida", 1, 1, 95)
+    return save_artifact(
+        session, campaign_id, "informe_personalizado", payload,
+        provider=payload["provider"], model=payload["model"],
+    )
+
+
 def run_single_agent(
     agent_id: str,
     campaign_id: str,
@@ -1146,6 +1229,7 @@ def run_single_agent(
     config: dict[str, Any] | None = None,
     progress_cb: Callable[..., Any] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    instructions: str = "",
 ) -> dict[str, Any]:
     """Ejecuta un agente individual del catálogo (botones de la campaña)."""
     if agent_id not in AGENTS_BY_ID:
@@ -1173,6 +1257,13 @@ def run_single_agent(
         return {"agent_id": agent_id, "analysis_id": analysis.id, "provider": analysis.provider,
                 "model": analysis.model, "verdict": analysis.verdict, "confidence": analysis.confidence,
                 "created_at": iso_z(analysis.created_at)}
+    if agent_id == "informe_personalizado":
+        art = run_custom_report(campaign_id, instructions, session=session, ch=ch, config=config,
+                                progress_cb=progress_cb, should_stop=should_stop)
+        payload = artifact_payload(art)
+        return {"agent_id": agent_id, "artifact_id": art.id, "status": payload.get("status", "ok"),
+                "chars": len(payload.get("report_md") or ""),
+                "provider": art.provider, "model": art.model}
     raise AgentError(f"Agente no ejecutable individualmente: {agent_id}")
 
 
@@ -1410,6 +1501,8 @@ def run_campaign_chat_reply(
         "used_logs": len(payload_out.get("logs_relevantes") or []),
         "web_search": bool(use_search),
     }
+    if reply.data_table is not None and reply.data_table.columns:
+        meta["data_table"] = reply.data_table.model_dump()
     correction_of = previous_assistant.id if (reply.contradicts_previous and previous_assistant is not None) else None
     assistant = CampaignChatMessage(
         campaign_id=campaign_id,

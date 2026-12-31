@@ -117,7 +117,7 @@
     <p class="muted small">Cada agente hace una tarea concreta con los logs de esta campaña. Si el contexto no cabe en la ventana del modelo, se trocea y se fusiona; nunca se envía de más.</p>
     {% if can_edit %}
     <div class="agent-grid">
-      {% for ag in agents %}
+      {% for ag in agents if ag.id != 'informe_personalizado' %}
       <form method="post" action="/campaigns/{{ campaign.id }}/agents/{{ ag.id }}" class="agent-card">
         {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
         <button class="btn btn-sm" type="submit" title="{{ ag.description }}">{{ ag.label }}</button>
@@ -125,6 +125,17 @@
       </form>
       {% endfor %}
     </div>
+    <form method="post" action="/campaigns/{{ campaign.id }}/custom-report" class="ask-form custom-report-form">
+      {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+      <label>Informe a medida
+        <textarea name="instructions" rows="2" maxlength="4000" required
+                  placeholder="Ej.: informe ejecutivo para el cliente, sin IPs internas, en tono no técnico, con top 5 atacantes y acciones sugeridas"></textarea>
+      </label>
+      <div class="filter-actions ask-actions">
+        <button class="btn btn-sm" type="submit" title="Genera un informe Markdown siguiendo estas instrucciones con la evidencia de la campaña">Generar informe a medida</button>
+        <span class="muted small">El agente redacta un Markdown con tus instrucciones y la evidencia; queda en «Análisis IA → Informes a medida».</span>
+      </div>
+    </form>
     {% else %}
     <p><span class="btn btn-disabled" title="Solo administradores o analistas pueden ejecutar agentes">Ejecutar agentes</span></p>
     {% endif %}
@@ -470,6 +481,24 @@
         <div class="alert alert-error small"><strong>Corrección / matiz{% if m.correction_of %} respecto al mensaje #{{ m.correction_of }}{% endif %}:</strong> {{ m.meta.get('correction_note') or 'Esta respuesta matiza información anterior.' }}</div>
         {% endif %}
         <div class="narrative">{{ m.content|md }}</div>
+        {% if m.meta.get('data_table') and m.meta.get('data_table').get('columns') %}
+        {% set dt = m.meta.get('data_table') %}
+        <div class="chat-table">
+          {% if dt.get('title') %}<h3 class="small">{{ dt.get('title') }}</h3>{% endif %}
+          <div class="table-wrap">
+            <table class="data">
+              <thead><tr>{% for col in dt.get('columns', []) %}<th>{{ col }}</th>{% endfor %}</tr></thead>
+              <tbody>
+                {% for row in dt.get('rows', []) %}
+                <tr>{% for cell in row %}<td class="small">{{ cell }}</td>{% endfor %}</tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <a class="btn btn-sm" title="Descargar la tabla en CSV"
+             href="/campaigns/{{ campaign.id }}/chat/{{ m.id }}/tabla.csv{{ scope.qs() }}">Descargar CSV</a>
+        </div>
+        {% endif %}
         {% if m.meta.get('sources') %}
         <details class="chat-sources"><summary class="small muted">Fuentes ({{ m.meta.get('sources')|length }})</summary>
           <ul class="plain-list small">{% for s in m.meta.get('sources', []) %}<li>{{ s }}</li>{% endfor %}</ul>
@@ -514,6 +543,8 @@
     <span class="muted small">Descargar informe:</span>
     <a class="btn btn-sm" title="Informe en Markdown" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='md') }}">Markdown</a>
     <a class="btn btn-sm" title="Informe en JSON" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='json') }}">JSON</a>
+    <a class="btn btn-sm" title="Informe HTML autónomo (se abre en el navegador)" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='html') }}">HTML</a>
+    <a class="btn btn-sm" title="Informe en PDF (requiere weasyprint en el servidor)" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe', format='pdf') }}">PDF</a>
   </div>
   {% if payload.get('summary') %}<p class="report-summary"><strong>{{ payload.get('summary') }}</strong></p>{% endif %}
   <dl class="kv">
@@ -635,6 +666,33 @@
     <button class="btn btn-primary btn-sm" type="submit">Analizar con IA</button>
     <span class="muted small">Envía la evidencia de la campaña a los agentes configurados; puede tardar unos minutos.</span>
   </form>
+  {% endif %}
+
+  {% if custom_reports %}
+  <h3>Informes IA a medida</h3>
+  <p class="muted small">Informes generados con las instrucciones del analista (agente «Informe a medida»); no sustituyen al informe estándar.</p>
+  {% for cr in custom_reports %}
+  <article class="custom-report">
+    <header class="chat-meta">
+      <strong>Informe a medida #{{ cr.id }}</strong>
+      <span class="muted small">{{ cr.created_at|dt }}{% if cr.provider %} · {{ cr.provider }}/{{ cr.model }}{% endif %}</span>
+    </header>
+    {% if cr.payload.get('status') == 'ok' and cr.payload.get('report_md') %}
+    <blockquote class="small muted">Instrucciones: {{ cr.payload.get('instructions') or '—' }}</blockquote>
+    <div class="narrative">{{ cr.payload.get('report_md', '')|md }}</div>
+    <div class="export-links">
+      <span class="muted small">Descargar:</span>
+      <a class="btn btn-sm" title="Informe a medida en Markdown" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe_medida', format='md') }}">Markdown</a>
+      <a class="btn btn-sm" title="Artefacto del informe a medida en JSON" href="/campaigns/{{ campaign.id }}/export{{ scope.qs(dataset='informe_medida', format='json') }}">JSON</a>
+    </div>
+    {% else %}
+    <p class="alert alert-error small">El informe a medida falló: {{ cr.payload.get('reason') or 'error desconocido' }}</p>
+    {% endif %}
+    {% if cr.payload.get('warnings') %}
+    <p class="small muted">Avisos: {{ cr.payload.get('warnings')|join(' · ') }}</p>
+    {% endif %}
+  </article>
+  {% endfor %}
   {% endif %}
 </section>
 

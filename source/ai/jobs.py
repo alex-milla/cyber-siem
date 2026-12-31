@@ -212,6 +212,7 @@ def _execute(kind: str, params: dict[str, Any], session: Any, job: Any, progress
         try:
             result = agents.run_single_agent(
                 agent_id, campaign_id, session=session, ch=ch,
+                instructions=str(params.get("instructions") or ""),
                 progress_cb=job_progress, should_stop=lambda: _job_cancelled(int(job.id)),
             )
         finally:

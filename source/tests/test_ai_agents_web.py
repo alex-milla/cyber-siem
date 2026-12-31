@@ -403,3 +403,102 @@ def test_guardar_ioc_manual_desde_campana(env):
     assert env.client.post(f"/campaigns/{env.campaigns['cli']}/iocs", data={"type": "ip", "value": "1.2.3.4"}).status_code == 404
     env.login("client")
     assert env.client.post(f"/campaigns/{cid}/iocs", data={"type": "ip", "value": "1.2.3.4"}).status_code == 403
+
+
+# --------------------------------------------------------------------------- informe a medida y tablas del chat (v0.0.0.21)
+
+
+def test_custom_report_encola_job_y_valida_instrucciones(env):
+    from app.models import LlmJob
+
+    cid = env.campaigns["net"]
+    env.login("analyst")
+    r = env.client.post(f"/campaigns/{cid}/custom-report",
+                        data={"instructions": "Informe ejecutivo sin IPs internas"})
+    assert r.status_code == 303
+    loc = r.headers["location"]
+    assert "ok=agent_queued" in loc and "#analisis" in loc
+    with Session(env.engine) as s:
+        job = s.get(LlmJob, _job_id(loc))
+        assert job.kind == "run_agent" and job.target == cid
+        params = json.loads(job.params_json)
+        assert params["agent_id"] == "informe_personalizado"
+        assert params["instructions"] == "Informe ejecutivo sin IPs internas"
+    # Instrucciones vacías: 400 en la propia ficha, sin job
+    r = env.client.post(f"/campaigns/{cid}/custom-report", data={"instructions": "   "})
+    assert r.status_code == 400 and "instrucciones" in r.text.lower()
+    # Cliente sin permisos: 403
+    env.login("client")
+    assert env.client.post(f"/campaigns/{env.campaigns['cli']}/custom-report",
+                           data={"instructions": "lo que sea"}).status_code == 403
+
+
+def test_custom_report_en_la_ficha_y_su_exportacion(env):
+    cid = env.campaigns["net"]
+    with Session(env.engine) as s:
+        s.add(AgentArtifact(
+            campaign_id=cid, agent_id="informe_personalizado", provider="unsloth", model="qwen",
+            payload=json.dumps({"status": "ok", "instructions": "resumen breve para el cliente",
+                                "report_md": "## Informe ejecutivo\n\nResumen sin datos técnicos.",
+                                "coverage": {"events_total": 12}, "warnings": []}, ensure_ascii=False),
+            created_at=utcnow(),
+        ))
+        s.commit()
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "Informes IA a medida" in r.text
+    assert "resumen breve para el cliente" in r.text and "Resumen sin datos técnicos." in r.text
+    assert f'export?tenant={env.tenant_a}&amp;dataset=informe_medida&amp;format=md' in r.text
+    # Exportación del informe a medida
+    r = env.client.get(f"/campaigns/{cid}/export", params={"dataset": "informe_medida", "format": "md"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/markdown")
+    assert "Resumen sin datos técnicos." in r.text
+    r = env.client.get(f"/campaigns/{cid}/export", params={"dataset": "informe_medida", "format": "json"})
+    assert r.status_code == 200 and r.json()["report_md"].startswith("## Informe")
+    # Sin informe a medida: 404 con mensaje accionable
+    r = env.client.get(f"/campaigns/{env.campaigns['aie']}/export",
+                       params={"dataset": "informe_medida", "format": "md"})
+    assert r.status_code == 404 and "Informe a medida" in r.text
+    # Aislamiento entre tenants
+    env.login("client")
+    assert env.client.get(f"/campaigns/{cid}/export",
+                          params={"dataset": "informe_medida", "format": "md"}).status_code == 404
+
+
+def test_chat_tabla_de_datos_render_y_csv(env):
+    cid = env.campaigns["net"]
+    meta = {"sources": ["logs ClickHouse"], "used_logs": 3,
+            "data_table": {"title": "Top IPs de la campaña",
+                           "columns": ["ip", "eventos"],
+                           "rows": [["1.2.3.4", "15"], ["5.6.7.8", "10"]]}}
+    with Session(env.engine) as s:
+        u = CampaignChatMessage(campaign_id=cid, role="user", author_username="analyst",
+                                content="Dame las IPs con sus eventos en una tabla", created_at=utcnow())
+        s.add(u)
+        s.commit()
+        s.refresh(u)
+        a = CampaignChatMessage(campaign_id=cid, role="assistant", author_username="IA",
+                                content="Aquí tienes la tabla.", provider="p", model="m",
+                                sources_json=json.dumps(meta, ensure_ascii=False), created_at=utcnow())
+        s.add(a)
+        s.commit()
+        s.refresh(a)
+        u_id, a_id = u.id, a.id
+
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "Top IPs de la campaña" in r.text and "1.2.3.4" in r.text
+    assert f"/campaigns/{cid}/chat/{a_id}/tabla.csv" in r.text
+    # CSV de la tabla del mensaje
+    r = env.client.get(f"/campaigns/{cid}/chat/{a_id}/tabla.csv")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert "ip,eventos" in r.text and "1.2.3.4" in r.text and "5.6.7.8" in r.text
+    # Mensaje del usuario (sin tabla): 404
+    assert env.client.get(f"/campaigns/{cid}/chat/{u_id}/tabla.csv").status_code == 404
+    # Mensaje inexistente: 404
+    assert env.client.get(f"/campaigns/{cid}/chat/99999/tabla.csv").status_code == 404
+    # Aislamiento: cliente de otro tenant no descarga la tabla
+    env.login("client")
+    assert env.client.get(f"/campaigns/{cid}/chat/{a_id}/tabla.csv").status_code == 404

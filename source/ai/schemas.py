@@ -366,6 +366,40 @@ class OsintReport(BaseModel):
         return _coerce_list(value, OsintCampaign)
 
 
+class ChatTable(BaseModel):
+    """Tabla de datos estructurada que el agente de chat puede devolver a petición."""
+
+    title: str = ""
+    columns: list[str] = Field(default_factory=list)
+    rows: list[list[str]] = Field(default_factory=list)
+
+    @field_validator("title", mode="before")
+    @classmethod
+    def _title(cls, value: Any) -> str:
+        return _as_text(value, 200)
+
+    @field_validator("columns", mode="before")
+    @classmethod
+    def _columns(cls, value: Any) -> list[str]:
+        cols = _clean_strings(value)[:30]
+        return [_as_text(c, 200) for c in cols]
+
+    @field_validator("rows", mode="before")
+    @classmethod
+    def _rows(cls, value: Any) -> list[list[str]]:
+        out: list[list[str]] = []
+        if not isinstance(value, list):
+            return out
+        for row in value[:200]:
+            if isinstance(row, dict):
+                # dict -> lista en el orden de las columnas si cuadra
+                row = list(row.values())
+            if not isinstance(row, list):
+                row = [row]
+            out.append([_as_text(cell, 500) for cell in row[:30]])
+        return out
+
+
 class ChatReply(BaseModel):
     """Respuesta del agente de chat de campaña."""
 
@@ -373,6 +407,7 @@ class ChatReply(BaseModel):
     contradicts_previous: bool = False
     correction_note: str = ""
     sources: list[str] = Field(default_factory=list)
+    data_table: ChatTable | None = None
 
     @field_validator("answer", "correction_note", mode="before")
     @classmethod
@@ -388,6 +423,16 @@ class ChatReply(BaseModel):
     @classmethod
     def _sources(cls, value: Any) -> list[str]:
         return _clean_strings(value)
+
+    @field_validator("data_table", mode="before")
+    @classmethod
+    def _table(cls, value: Any) -> Any:
+        # Acepta None/vacío/dict con columnas+filas; tablas sin columnas se ignoran.
+        if value is None or value == {} or value == "":
+            return None
+        if isinstance(value, dict) and not (value.get("columns") or value.get("rows")):
+            return None
+        return value
 
 
 class FrameworkMatch(BaseModel):

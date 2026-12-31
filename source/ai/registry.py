@@ -236,7 +236,8 @@ def ensure_agent_tasks(session: Any) -> None:
     existing = {str(r.task) for r in session.exec(select(LlmTaskConfig)).all()}
     # Solo las tareas nuevas de agentes; las históricas sin cadena siguen cayendo
     # al perfil predeterminado (comportamiento previo).
-    missing = [task for task in ("extraccion_indicadores", "osint_campania", "chat_campania")
+    missing = [task for task in ("extraccion_indicadores", "osint_campania", "chat_campania",
+                                 "informe_a_medida")
                if task not in existing]
     if not missing:
         return

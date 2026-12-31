@@ -558,6 +558,25 @@ def _render_campaign_detail(
                 "created_at": art.created_at, "payload": parsed_art,
             }
 
+    # Informes IA a medida (agente informe_personalizado, los 3 últimos)
+    custom_reports: list[dict[str, Any]] = []
+    for art in session.exec(
+        select(AgentArtifact)
+        .where(AgentArtifact.campaign_id == campaign_id, AgentArtifact.agent_id == "informe_personalizado")
+        .order_by(AgentArtifact.created_at.desc(), AgentArtifact.id.desc())
+        .limit(3)
+    ).all():
+        try:
+            parsed_cr = json.loads(art.payload or "{}")
+            if not isinstance(parsed_cr, dict):
+                parsed_cr = {}
+        except (TypeError, ValueError):
+            parsed_cr = {}
+        custom_reports.append({
+            "id": art.id, "provider": art.provider, "model": art.model,
+            "created_at": art.created_at, "payload": parsed_cr,
+        })
+
     # Hilo de chat append-only de la campaña
     chat_messages: list[dict[str, Any]] = []
     for msg in session.exec(
@@ -621,6 +640,7 @@ def _render_campaign_detail(
             "artifacts": artifacts,
             "extractor": artifacts.get("extractor_indicadores"),
             "osint": artifacts.get("osint_web"),
+            "custom_reports": custom_reports,
             "chat_messages": chat_messages,
             "ioc_type_map": ioc_type_map,
             "ioc_candidate_rows": ioc_candidate_rows,
@@ -875,6 +895,127 @@ def _latest_artifact(session: Session, campaign_id: str, agent_id: str) -> Agent
     ).first()
 
 
+def _campaign_report_pdf(campaign_id: str, html_text: str):
+    """Renderiza el informe HTML a PDF con weasyprint (como los informes semanales)."""
+    import tempfile
+    from pathlib import Path
+
+    try:
+        from reports.weekly import render_pdf
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=f"PDF no disponible: {type(exc).__name__}: {exc}")
+    fd, tmp_path = tempfile.mkstemp(suffix=".pdf", prefix=f"siem_{campaign_id}_")
+    os.close(fd)
+    try:
+        error = render_pdf(html_text, Path(tmp_path))
+        if error:
+            raise HTTPException(status_code=503, detail=f"PDF no disponible: {error}")
+        from starlette.background import BackgroundTask
+
+        return FileResponse(
+            tmp_path, media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{campaign_id}_informe.pdf"'},
+            background=BackgroundTask(os.unlink, tmp_path),
+        )
+    except HTTPException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    except Exception:  # noqa: BLE001
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+@router.post("/campaigns/{campaign_id}/custom-report")
+def campaign_custom_report(
+    campaign_id: str,
+    request: Request,
+    instructions: str = Form(""),
+    tenant: str = Form(""),
+    zone: str = Form(""),
+    user: User = Depends(require_role("admin", "analyst")),
+    session: Session = Depends(get_db),
+    ch: Any = Depends(get_ch),
+):
+    """Encola el agente «Informe a medida» con las instrucciones libres del analista."""
+    from ai import agents as ai_agents
+    from ai import jobs as ai_jobs
+
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    try:
+        text = ai_agents.clean_custom_instructions(instructions)
+    except ai_agents.AgentError as exc:
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, None, error=str(exc), status_code=400,
+        )
+    if ch is None:
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, ch,
+            error="ClickHouse no disponible: no se puede generar el informe a medida.",
+            status_code=503,
+        )
+    try:
+        queued = ai_jobs.enqueue_job(
+            session, kind="run_agent", target=campaign_id,
+            params={"campaign_id": campaign_id, "agent_id": "informe_personalizado",
+                    "instructions": text, "user_id": user.id, "username": user.username},
+            requested_by=user.id, username=user.username,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("campaign_custom_report: no se pudo encolar")
+        return _render_campaign_detail(
+            request, campaign_id, scope, user, session, ch,
+            error=f"No se pudo encolar el informe a medida: {exc}", status_code=500,
+        )
+    return RedirectResponse(
+        f"/campaigns/{campaign_id}{scope.qs(ok='agent_queued', job=queued.id)}#analisis", status_code=303
+    )
+
+
+@router.get("/campaigns/{campaign_id}/chat/{message_id}/tabla.csv")
+def campaign_chat_table_csv(
+    campaign_id: str,
+    message_id: str,
+    tenant: str = "",
+    zone: str = "",
+    user: User = Depends(current_user),
+    session: Session = Depends(get_db),
+):
+    """Descarga en CSV la tabla de datos que el agente de chat adjuntó a un mensaje."""
+    from app import exports as app_exports
+
+    scope, _campaign = _campaign_for_scope(session, user, campaign_id, tenant, zone)
+    msg_id = _parse_int(message_id)
+    if msg_id is None:
+        raise HTTPException(status_code=404, detail="Mensaje no encontrado")
+    msg = session.get(CampaignChatMessage, msg_id)
+    if msg is None or msg.campaign_id != campaign_id or msg.role != "assistant":
+        raise HTTPException(status_code=404, detail="Mensaje no encontrado")
+    meta: dict[str, Any] = {}
+    try:
+        parsed_meta = json.loads(msg.sources_json or "{}")
+        if isinstance(parsed_meta, dict):
+            meta = parsed_meta
+    except (TypeError, ValueError):
+        meta = {}
+    table = meta.get("data_table")
+    if not isinstance(table, dict) or not table.get("columns"):
+        raise HTTPException(status_code=404, detail="Este mensaje no incluye tabla de datos.")
+    rows = [[("" if c is None else c) for c in (r if isinstance(r, list) else [r])]
+            for r in (table.get("rows") or [])]
+    text = app_exports.csv_text([str(c) for c in (table.get("columns") or [])], rows)
+    return Response(
+        content=text,
+        media_type=app_exports.MEDIA_TYPES["csv"],
+        headers={"Content-Disposition": f'attachment; filename="{campaign_id}_chat_{msg_id}.csv"'},
+    )
+
+
 @router.get("/campaigns/{campaign_id}/export")
 def campaign_export(
     campaign_id: str,
@@ -941,14 +1082,36 @@ def campaign_export(
             payload = {}
         meta = scope.zone_meta()
         zone_meta = meta.get(campaign.zone_id) or {"domain": campaign.zone_id, "tenant": "", "color": ""}
+        report_kwargs = {
+            "campaign": campaign, "domain": zone_meta["domain"], "tenant_name": zone_meta["tenant"],
+            "payload": payload, "provider": analysis.provider, "model": analysis.model,
+            "created_at": analysis.created_at,
+        }
         if fmt == "md":
-            text = app_exports.analysis_markdown(
-                campaign=campaign, domain=zone_meta["domain"], tenant_name=zone_meta["tenant"],
-                payload=payload, provider=analysis.provider, model=analysis.model,
-                created_at=analysis.created_at,
-            )
-        else:
+            text = app_exports.analysis_markdown(**report_kwargs)
+        elif fmt == "json":
             text = app_exports.analysis_json(payload)
+        elif fmt == "html":
+            return Response(
+                content=app_exports.analysis_html(**report_kwargs),
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": f'inline; filename="{campaign_id}_informe.html"'},
+            )
+        else:  # pdf
+            return _campaign_report_pdf(campaign_id, app_exports.analysis_html(**report_kwargs))
+    elif spec["requires"] == "informe_medida":
+        art = _latest_artifact(session, campaign_id, "informe_personalizado")
+        art_payload: dict[str, Any] = {}
+        if art is not None:
+            try:
+                parsed = json.loads(art.payload or "{}")
+                art_payload = parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                art_payload = {}
+        if not art_payload.get("report_md"):
+            raise HTTPException(status_code=404, detail="Sin informe a medida todavía: escribe las instrucciones y ejecuta el agente «Informe a medida».")
+        text = (art_payload["report_md"] if fmt == "md"
+                else json.dumps(art_payload, ensure_ascii=False, indent=2, default=str))
     else:  # chat
         messages: list[dict[str, Any]] = []
         for msg in session.exec(

@@ -8,6 +8,7 @@ views.py se encarga del ámbito, los permisos y las cabeceras de descarga.
 from __future__ import annotations
 
 import csv
+import html as _html
 import io
 import json
 from datetime import datetime, timezone
@@ -44,8 +45,10 @@ DATASETS: dict[str, dict[str, Any]] = {
                   "label": "Historial 90 días (otras zonas del tenant)"},
     "indicadores": {"formats": ("csv", "json"), "requires": "extractor",
                     "label": "Indicadores extraídos"},
-    "informe": {"formats": ("md", "json"), "requires": "analisis",
+    "informe": {"formats": ("md", "json", "html", "pdf"), "requires": "analisis",
                 "label": "Informe IA"},
+    "informe_medida": {"formats": ("md", "json"), "requires": "informe_medida",
+                      "label": "Informe IA a medida"},
     "chat": {"formats": ("md",), "requires": "chat",
              "label": "Transcripción del chat"},
 }
@@ -291,6 +294,137 @@ def analysis_markdown(
 
 def analysis_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
+
+
+# --------------------------------------------------------------------------- informe IA (HTML)
+
+
+_REPORT_CSS = """
+body{font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;margin:0;background:#f4f6f9;
+color:#1c2733;line-height:1.55;padding:2rem}
+main{max-width:900px;margin:0 auto;background:#fff;border:1px solid #dbe3ec;border-radius:8px;padding:2rem}
+h1{font-size:1.45rem;margin:.2rem 0 .6rem}h2{font-size:1.15rem;margin:1.4rem 0 .4rem;border-bottom:1px solid #e3e9f0;padding-bottom:.2rem}
+h3{font-size:1rem;margin:1rem 0 .3rem}code{background:#eef2f7;border-radius:3px;padding:.05rem .3rem;font-size:.9em}
+ul{padding-left:1.2rem}li{margin:.15rem 0}
+table{border-collapse:collapse;width:100%;font-size:.85rem;margin:.5rem 0}
+th,td{border:1px solid #dbe3ec;padding:.3rem .45rem;text-align:left;vertical-align:top}
+th{background:#eef2f7}tr:nth-child(even) td{background:#f8fafc}
+.meta{color:#51606f;font-size:.86rem}blockquote{border-left:3px solid #f58220;margin:.6rem 0;padding:.2rem .8rem;background:#fff7ef}
+footer{margin-top:2rem;color:#6b7885;font-size:.78rem;border-top:1px solid #e3e9f0;padding-top:.6rem}
+"""
+
+
+def _esc(value: Any) -> str:
+    return _html.escape(_s(value))
+
+
+def _html_table(headers: list[str], rows: list[list[Any]]) -> str:
+    if not rows:
+        return "<p class='meta'>_(sin datos)_</p>"
+    out = ["<table><thead><tr>" + "".join(f"<th>{_esc(h)}</th>" for h in headers) + "</tr></thead><tbody>"]
+    for row in rows:
+        out.append("<tr>" + "".join(f"<td>{_esc(v)}</td>" for v in row) + "</tr>")
+    out.append("</tbody></table>")
+    return "".join(out)
+
+
+def analysis_html(
+    *,
+    campaign: Any,
+    domain: str,
+    tenant_name: str,
+    payload: dict[str, Any],
+    provider: str,
+    model: str,
+    created_at: Any,
+) -> str:
+    """Informe HTML autónomo (CSS inline, sin recursos externos) del payload de AiAnalysis."""
+    def dt(value: Any) -> str:
+        return _md_dt(value)
+
+    parts: list[str] = [
+        "<!doctype html><html lang='es'><head><meta charset='utf-8'>",
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+        f"<title>Informe de campaña {_esc(campaign.id)}</title>",
+        f"<style>{_REPORT_CSS}</style></head><body><main>",
+        f"<h1>Informe de campaña {_esc(campaign.id)}</h1>",
+        "<p class='meta'>",
+        f"Dominio <strong>{_esc(domain)}</strong>",
+        (f" · tenant <strong>{_esc(tenant_name)}</strong>" if tenant_name else ""),
+        f" · ventana {dt(campaign.started_at)} → {dt(campaign.ended_at or campaign.started_at)} (UTC)",
+        f" · {campaign.event_count} eventos · estado {campaign.status} · severidad {campaign.severity or '—'}",
+        f"<br>Análisis IA: {_esc(provider)}/{_esc(model)} · {dt(created_at)}",
+        "</p>",
+    ]
+    if payload.get("analysis_fallback"):
+        parts.append(f"<blockquote><strong>Informe de respaldo automático.</strong> Motivo: "
+                     f"<code>{_esc(payload.get('fallback_reason'))}</code></blockquote>")
+    parts += [
+        "<h2>Resumen</h2>", f"<p><strong>{_esc(payload.get('summary') or 'sin resumen')}</strong></p>",
+        "<h2>Veredicto</h2><ul>",
+        f"<li><strong>Veredicto:</strong> {_esc(payload.get('verdict'))} "
+        f"(confianza {int(round(float(payload.get('confidence') or 0) * 100))}%)</li>",
+        f"<li><strong>Tipo:</strong> {_esc(payload.get('campaign_type'))} · "
+        f"<strong>Severidad:</strong> {_esc(payload.get('severity'))} · "
+        f"<strong>Riesgo de FP:</strong> {_esc(payload.get('false_positive_risk'))}</li>",
+        f"<li><strong>MITRE ATT&amp;CK:</strong> {_esc(', '.join(payload.get('mitre_attack') or []) or '—')}</li>",
+    ]
+    fw = payload.get("framework_similarity") or {}
+    if isinstance(fw, dict) and (fw.get("matches") or fw.get("evidence")):
+        parts.append(f"<li><strong>Frameworks similares:</strong> "
+                     f"{_esc(', '.join(fw.get('matches') or []) or '—')}"
+                     + (f" — {_esc(fw.get('evidence'))}" if fw.get("evidence") else "") + "</li>")
+    if payload.get("osint_status"):
+        parts.append(f"<li><strong>OSINT:</strong> {_esc(payload.get('osint_status'))}</li>")
+    cov = payload.get("coverage") or {}
+    if cov.get("events_total"):
+        parts.append(f"<li><strong>Cobertura:</strong> {cov.get('events_sampled', 0)} de "
+                     f"{cov.get('events_total', 0)} eventos ({_esc(cov.get('sample_strategy'))})</li>")
+    parts.append("</ul>")
+    # Narrativa en Markdown básico: reutiliza el renderizador seguro de la consola
+    from app.templating import render_markdown_safe
+
+    parts.append("<h2>Narrativa</h2>")
+    parts.append(str(render_markdown_safe(payload.get("narrative") or "")) or "<p class='meta'>sin narrativa</p>")
+    actions = payload.get("recommended_actions") or []
+    if actions:
+        parts.append("<h2>Acciones recomendadas</h2><ul>" + "".join(f"<li>{_esc(a)}</li>" for a in actions) + "</ul>")
+    indicators = [i for i in (payload.get("indicators") or []) if isinstance(i, dict)]
+    if indicators:
+        headers, rows = _indicator_rows(indicators)
+        parts.append("<h2>Indicadores</h2>")
+        parts.append(_html_table(headers, rows))
+    observed = [e for e in (payload.get("observed_evidence") or []) if isinstance(e, dict)]
+    if observed:
+        parts.append("<h2>Evidencia observada</h2>")
+        parts.append(_html_table(["Afirmación", "Evidencia", "Conf.", "Fuente"],
+                                 [[e.get("claim"), e.get("evidence"),
+                                   f"{int(round(float(e.get('confidence') or 0) * 100))}%",
+                                   e.get("source", "logs")] for e in observed]))
+    findings = [f for f in (payload.get("osint_findings") or []) if isinstance(f, dict)]
+    known = [k for k in (payload.get("known_campaigns") or []) if isinstance(k, dict)]
+    if known or findings:
+        parts.append("<h2>OSINT y campañas conocidas</h2><ul>")
+        for kc in known:
+            parts.append(f"<li><strong>{_esc(kc.get('name'))}</strong> (conf. "
+                         f"{int(round(float(kc.get('confidence') or 0) * 100))}%) — {_esc(kc.get('evidence'))}"
+                         + (f" · <a href='{_esc(kc.get('source_url'))}'>fuente</a>" if kc.get("source_url") else "")
+                         + "</li>")
+        parts.append("</ul>")
+        if findings:
+            parts.append(_html_table(["Indicador", "Hallazgo", "Campaña", "Verificado", "Fuente"],
+                                     [[f.get("indicator"), f.get("summary"), f.get("known_campaign"),
+                                       "sí" if f.get("verified") else "no", _s(f.get("source_url")) or "sin URL"]
+                                      for f in findings]))
+    limitations = payload.get("limitations") or []
+    if limitations:
+        parts.append("<h2>Limitaciones</h2><ul>" + "".join(f"<li>{_esc(l)}</li>" for l in limitations) + "</ul>")
+    parts += [
+        f"<footer>Informe generado por SIEM-LXC el {dt(created_at)}. "
+        f"Campaña <code>{_esc(campaign.id)}</code> · dominio <code>{_esc(domain)}</code>.</footer>",
+        "</main></body></html>",
+    ]
+    return "".join(parts)
 
 
 # --------------------------------------------------------------------------- chat (Markdown)

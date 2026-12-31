@@ -550,6 +550,98 @@ def test_chat_valida_pregunta_y_mensaje(tmp_path, monkeypatch):
             agents.run_campaign_chat_reply("cmp-1", 999, session=s, ch=None)
 
 
+# --------------------------------------------------------------------------- informe a medida y tablas del chat (v0.0.0.21)
+
+
+def test_chatreply_data_table_normaliza_y_se_guarda_en_meta(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path)
+    ch = EvidenceFakeCH(10)
+
+    # Normalización del esquema: números a texto, dict-fila a lista, tabla vacía -> None
+    t = ChatReply.model_validate({
+        "answer": "Tabla con las IPs",
+        "data_table": {"title": "Top IPs", "columns": ["IP", "Eventos"],
+                       "rows": [["1.2.3.4", 15], {"IP": "5.6.7.8", "Eventos": 10}]},
+    })
+    assert t.data_table is not None and t.data_table.columns == ["IP", "Eventos"]
+    assert t.data_table.rows == [["1.2.3.4", "15"], ["5.6.7.8", "10"]]
+    assert ChatReply.model_validate({"answer": "x", "data_table": {}}).data_table is None
+    assert ChatReply.model_validate({"answer": "x", "data_table": None}).data_table is None
+
+    def fake_run_task(task, system, user, validators, config=None, **kwargs):
+        assert task == "chat_campania"
+        return _result(ChatReply(
+            answer="Aquí tienes la tabla de IPs con sus eventos.",
+            sources=["logs ClickHouse"],
+            data_table={"title": "IPs por eventos", "columns": ["ip", "eventos"],
+                        "rows": [["1.2.3.4", 15], ["5.6.7.8", 10]]},
+        ))
+
+    monkeypatch.setattr(ai_router, "run_task", fake_run_task)
+    with Session(eng) as s:
+        u = CampaignChatMessage(campaign_id="cmp-1", role="user", author_username="ana",
+                                 content="Dame las IPs con sus eventos en una tabla", created_at=T0)
+        s.add(u)
+        s.commit()
+        s.refresh(u)
+        a = agents.run_campaign_chat_reply("cmp-1", u.id, session=s, ch=ch)
+        meta = json.loads(a.sources_json)
+        assert meta["data_table"]["title"] == "IPs por eventos"
+        assert meta["data_table"]["columns"] == ["ip", "eventos"]
+        assert meta["data_table"]["rows"] == [["1.2.3.4", "15"], ["5.6.7.8", "10"]]
+
+
+def test_run_custom_report_genera_markdown_y_valida_instrucciones(tmp_path, monkeypatch):
+    monkeypatch.setenv("APP_SECRET_KEY", "clave-de-pruebas-suficientemente-larga")
+    eng = make_db(tmp_path)
+    ch = EvidenceFakeCH(25)
+
+    with pytest.raises(agents.AgentError):
+        agents.clean_custom_instructions("")
+    with pytest.raises(agents.AgentError):
+        agents.clean_custom_instructions("x" * (agents.MAX_CUSTOM_INSTRUCTIONS + 1))
+    assert agents.clean_custom_instructions("  informe ejecutivo  ") == "informe ejecutivo"
+
+    seen: dict = {}
+
+    def fake_text_task(task, system, user, **kwargs):
+        seen["task"] = task
+        seen["system"] = system
+        seen["user"] = json.loads(user)
+        return {"provider": "unsloth-local", "model": "nemotron-e4b",
+                "text": "## Informe ejecutivo\n\nResumen para dirección, sin IPs internas."}
+
+    monkeypatch.setattr(ai_router, "run_text_task", fake_text_task)
+    with Session(eng) as s:
+        art = agents.run_custom_report("cmp-1", "Informe ejecutivo sin IPs internas", session=s, ch=ch)
+        assert seen["task"] == "informe_a_medida"
+        assert "instrucciones" in seen["system"].lower() or "instrucciones" in seen["user"]
+        assert seen["user"]["instrucciones"] == "Informe ejecutivo sin IPs internas"
+        assert seen["user"]["campaign_id"] == "cmp-1"
+        payload = json.loads(art.payload)
+        assert art.agent_id == "informe_personalizado"
+        assert payload["status"] == "ok"
+        assert payload["report_md"].startswith("## Informe ejecutivo")
+        assert payload["instructions"] == "Informe ejecutivo sin IPs internas"
+        assert payload["provider"] == "unsloth-local" and payload["model"] == "nemotron-e4b"
+
+        result = agents.run_single_agent("informe_personalizado", "cmp-1", session=s, ch=ch,
+                                         instructions="otro informe más breve")
+        assert result["agent_id"] == "informe_personalizado" and result["status"] == "ok"
+        assert result["chars"] == len(payload["report_md"])
+
+        # Sin instrucciones el agente no arranca
+        with pytest.raises(agents.AgentError):
+            agents.run_single_agent("informe_personalizado", "cmp-1", session=s, ch=ch)
+
+        # Si el modelo no devuelve texto, error accionable
+        monkeypatch.setattr(ai_router, "run_text_task",
+                            lambda *a, **k: {"provider": "p", "model": "m", "text": "   "})
+        with pytest.raises(AiError, match="vacío"):
+            agents.run_custom_report("cmp-1", "informe imposible", session=s, ch=ch)
+
+
 # --------------------------------------------------------------------------- robustez v0.0.0.10
 
 

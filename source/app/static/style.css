@@ -669,3 +669,10 @@ td.path, td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; wh
 table.data td.nowrap, table.data th.nowrap { white-space: nowrap; }
 .export-links { display: flex; flex-wrap: wrap; gap: .35rem; align-items: center; margin: .3rem 0 .7rem; }
 .export-links .btn { margin: 0; }
+/* Fase 4 (v0.0.0.21): informes a medida y tablas del chat */
+.custom-report-form { margin-top: .6rem; }
+.custom-report { border: 1px solid var(--border-soft, #2a3b4d); border-radius: 6px; padding: .5rem .7rem; margin: .5rem 0; }
+.custom-report blockquote { border-left: 3px solid var(--accent, #f58220); margin: .3rem 0; padding: .15rem .6rem; }
+.chat-table { margin: .4rem 0 .6rem; }
+.chat-table h3 { margin: .2rem 0 .3rem; }
+.chat-table .btn { margin-top: .35rem; }
