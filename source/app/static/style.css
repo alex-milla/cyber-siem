@@ -628,3 +628,12 @@ td.path, td.ua { max-width: 280px; overflow: hidden; text-overflow: ellipsis; wh
   .page-head { align-items: flex-start; }
   .kv { grid-template-columns: 120px 1fr; }
 }
+
+/* Evidencia de campaña (v0.0.0.15) */
+.attack-routes { list-style: none; margin: .4rem 0; padding: 0; display: grid; gap: .5rem; }
+.attack-routes > li { border: 1px solid var(--border-soft, #2a3b4d); border-radius: 6px; padding: .45rem .6rem; }
+.route-steps { margin-top: .25rem; display: flex; flex-wrap: wrap; gap: .25rem .35rem; align-items: center; }
+.route-step { background: var(--panel-2, rgba(255,255,255,.04)); border-radius: 4px; padding: .1rem .35rem; }
+.route-arrow { color: var(--muted, #93a5b8); font-weight: bold; }
+.evidence-details { margin: .6rem 0; }
+.evidence-details > summary { cursor: pointer; margin-bottom: .35rem; }

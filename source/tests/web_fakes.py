@@ -150,6 +150,11 @@ class WebFakeClickHouse:
             for r in rows:
                 agg7[str(r[5] or "XX")] = agg7.get(str(r[5] or "XX"), 0) + 1
             return FakeResult([(c, n) for c, n in agg7.items()])
+        if "GROUP BY rule_id" in flat:
+            agg8: dict[str, int] = {}
+            for r in rows:
+                agg8[str(r[10] or "unknown")] = agg8.get(str(r[10] or "unknown"), 0) + 1
+            return FakeResult([(rid, n) for rid, n in agg8.items()])
         if "GROUP BY bucket" in flat:
             return FakeResult([(rows[0][0], len(rows))] if rows else [])
         if "ORDER BY datetime ASC" in flat:

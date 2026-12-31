@@ -765,6 +765,20 @@ def build_campaign_evidence(
                 "rule_id": str(r[10] or "") if len(r) > 10 else "",
             })
 
+        # --- reglas WAF disparadas dentro de la campaña (distribución de rule_id)
+        rules_detail: list[dict[str, Any]] = []
+        for r in q(
+            f"SELECT rule_id, count() AS n FROM siem.events WHERE {where} "
+            f"GROUP BY rule_id ORDER BY n DESC LIMIT 20",
+            label="reglas",
+        ):
+            if not r:
+                continue
+            rid = str(r[0] or "")
+            if not rid:
+                continue
+            rules_detail.append({"rule_id": rid, "count": int(r[1] or 0) if len(r) > 1 else 0})
+
         # --- historial de las top IPs en las zonas del mismo tenant (90 días)
         campaign_history: list[dict[str, Any]] = []
         top_ips = [item["ip"] for item in ips[:15] if item.get("ip")]
@@ -830,6 +844,7 @@ def build_campaign_evidence(
             "user_agents_detail": uas_detail,
             "timeline": timeline,
             "raw_events": raw_events,
+            "rules_detail": rules_detail,
             "campaign_history": campaign_history,
             "events_total": events_total,
             "events_sampled": events_sampled,
@@ -852,3 +867,77 @@ def build_campaign_evidence(
                 session.close()
             except Exception:
                 pass
+
+
+def derive_attack_routes(
+    raw_events: list[dict[str, Any]] | None,
+    *,
+    limit_ips: int = 10,
+    limit_steps: int = 12,
+) -> list[dict[str, Any]]:
+    """Deriva «rutas de ataque» de la muestra de eventos crudos (función pura).
+
+    Por cada IP (las de más eventos, hasta `limit_ips`) devuelve la secuencia de
+    paths distintos en orden de primera aparición (hasta `limit_steps`), con la
+    hora del primer intento y el número de veces solicitado:
+
+        [{"ip", "asn", "asn_name", "country", "events",
+          "steps": [{"path", "first_seen", "count"}]}]
+    """
+    events = [e for e in (raw_events or []) if isinstance(e, dict) and e.get("ip")]
+    if not events:
+        return []
+    ordered = sorted(events, key=lambda e: str(e.get("datetime") or ""))
+    per_ip: dict[str, dict[str, Any]] = {}
+    for ev in ordered:
+        ip = str(ev.get("ip") or "")
+        if not ip:
+            continue
+        entry = per_ip.get(ip)
+        if entry is None:
+            entry = {
+                "ip": ip,
+                "asn": ev.get("asn") or 0,
+                "asn_name": str(ev.get("asn_name") or ""),
+                "country": str(ev.get("country") or ""),
+                "events": 0,
+                "steps": OrderedDict(),
+            }
+            per_ip[ip] = entry
+        entry["events"] += 1
+        if not entry.get("asn") and ev.get("asn"):
+            entry["asn"] = ev.get("asn")
+        if not entry.get("asn_name") and ev.get("asn_name"):
+            entry["asn_name"] = str(ev.get("asn_name") or "")
+        if not entry.get("country") and ev.get("country"):
+            entry["country"] = str(ev.get("country") or "")
+        path = str(ev.get("path") or "")
+        if not path:
+            continue
+        step = entry["steps"].get(path)
+        if step is None:
+            entry["steps"][path] = {
+                "path": path[:300],
+                "first_seen": ev.get("datetime") or "",
+                "count": 1,
+            }
+        else:
+            step["count"] += 1
+    max_ips = max(1, int(limit_ips))
+    max_steps = max(1, int(limit_steps))
+    ranked = sorted(per_ip.values(), key=lambda e: (-e["events"], e["ip"]))[:max_ips]
+    out: list[dict[str, Any]] = []
+    for entry in ranked:
+        steps = list(entry["steps"].values())[:max_steps]
+        if not steps:
+            continue
+        out.append({
+            "ip": entry["ip"],
+            "asn": entry["asn"],
+            "asn_name": entry["asn_name"],
+            "country": entry["country"],
+            "events": entry["events"],
+            "steps": steps,
+            "steps_total": len(entry["steps"]),
+        })
+    return out

@@ -133,6 +133,208 @@
   </section>
 </div>
 
+<section class="card" id="evidencia" aria-label="Evidencia de la campaña">
+  <h2>Evidencia de la campaña</h2>
+  {% if evidence %}
+  <p class="muted small">Datos deterministas de ClickHouse para esta ventana (sin IA). {{ evidence.get('coverage', {}).get('events_sampled', 0) }} eventos crudos muestreados de {{ evidence.get('coverage', {}).get('events_total', 0) }} totales · {{ evidence.get('coverage', {}).get('ips_listed', 0) }} IPs listadas.</p>
+
+  <h3>Top atacantes (IPs)</h3>
+  {% if evidence.get('ips') %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>IP</th><th>ASN</th><th>País</th><th>Eventos</th><th>Primera vez</th><th>Última vez</th><th>Acciones</th></tr></thead>
+      <tbody>
+        {% for r in evidence.get('ips', [])[:20] %}
+        <tr>
+          <td class="mono">{{ r.get('ip', '') }}</td>
+          <td class="small"><span class="badge tech-badge mono">{{ r.get('asn') or '—' }}</span> {{ r.get('asn_name') or '' }}</td>
+          <td class="small">{{ r.get('country') or '—' }}</td>
+          <td class="mono small">{{ r.get('count', 0) }}</td>
+          <td class="mono small">{{ r.get('first_seen') or '—' }}</td>
+          <td class="mono small">{{ r.get('last_seen') or '—' }}</td>
+          <td class="nowrap">
+            {% if can_edit and r.get('ip') %}
+            <form method="post" action="/campaigns/{{ campaign.id }}/iocs" class="inline-form">
+              {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+              <input type="hidden" name="type" value="ip">
+              <input type="hidden" name="value" value="{{ r.get('ip', '') }}">
+              <button class="btn btn-sm" type="submit" title="Guardar esta IP en IoCs (fuente ai)">Guardar IoC</button>
+            </form>
+            <a class="btn btn-sm" href="/events?ip={{ r.get('ip', '')|urlencode }}&amp;from={{ events_from }}&amp;to={{ events_to }}">Ver eventos</a>
+            {% else %}<span class="muted small">—</span>{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if evidence.get('ips')|length > 20 %}<p class="muted small">Mostrando 20 de {{ evidence.get('ips')|length }} IPs listadas.</p>{% endif %}
+  {% else %}<p class="muted small">Sin IPs en la muestra.</p>{% endif %}
+
+  {% if attack_routes %}
+  <h3>Rutas de ataque derivadas (por IP)</h3>
+  <ul class="attack-routes">
+    {% for route in attack_routes %}
+    <li>
+      <div><strong class="mono">{{ route.get('ip') }}</strong>
+        {% if route.get('asn') %}<span class="badge tech-badge mono">AS{{ route.get('asn') }}</span>{% endif %}
+        <span class="muted small">{{ route.get('asn_name') or '' }} · {{ route.get('events', 0) }} eventos</span></div>
+      <div class="route-steps small">
+        {% for step in route.get('steps', []) %}
+        <span class="route-step"><span class="mono">{{ step.get('path') }}</span><span class="muted"> ×{{ step.get('count', 1) }} · {{ step.get('first_seen') }}</span></span>{% if not loop.last %}<span class="route-arrow" aria-hidden="true">→</span>{% endif %}
+        {% endfor %}
+        {% if route.get('steps_total', 0) > route.get('steps', [])|length %}<span class="muted"> … ({{ route.get('steps_total') }} paths distintos)</span>{% endif %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+
+  <details class="evidence-details" open>
+    <summary><strong>Paths y User-Agents con conteos</strong></summary>
+    <div class="grid-2 ctx-sections">
+      <div>
+        <h3>Paths más pedidos</h3>
+        {% if evidence.get('paths_detail') %}
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>Path</th><th>Conteo</th>{% if can_edit %}<th>Acciones</th>{% endif %}</tr></thead>
+            <tbody>
+              {% for pl in evidence.get('paths_detail', [])[:30] %}
+              <tr>
+                <td class="mono path small" title="{{ pl.get('path', '') }}">{{ pl.get('path', '') }}</td>
+                <td class="mono small">{{ pl.get('count', 0) }}</td>
+                {% if can_edit %}
+                <td class="nowrap">
+                  <form method="post" action="/campaigns/{{ campaign.id }}/iocs" class="inline-form">
+                    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+                    <input type="hidden" name="type" value="path_pattern">
+                    <input type="hidden" name="value" value="{{ pl.get('path', '') }}">
+                    <button class="btn btn-sm" type="submit" title="Guardar este path en IoCs (fuente ai)">Guardar IoC</button>
+                  </form>
+                </td>
+                {% endif %}
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}<p class="muted small">—</p>{% endif %}
+      </div>
+      <div>
+        <h3>User-Agents</h3>
+        {% if evidence.get('user_agents_detail') %}
+        <div class="table-wrap">
+          <table class="data">
+            <thead><tr><th>User-Agent</th><th>Conteo</th>{% if can_edit %}<th>Acciones</th>{% endif %}</tr></thead>
+            <tbody>
+              {% for ua in evidence.get('user_agents_detail', [])[:20] %}
+              <tr>
+                <td class="small path" title="{{ ua.get('user_agent', '') }}">{{ ua.get('user_agent', '') }}</td>
+                <td class="mono small">{{ ua.get('count', 0) }}</td>
+                {% if can_edit %}
+                <td class="nowrap">
+                  <form method="post" action="/campaigns/{{ campaign.id }}/iocs" class="inline-form">
+                    {% for k, v in scope.scope_params().items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+                    <input type="hidden" name="type" value="user_agent">
+                    <input type="hidden" name="value" value="{{ ua.get('user_agent', '') }}">
+                    <button class="btn btn-sm" type="submit" title="Guardar este user-agent en IoCs (fuente ai)">Guardar IoC</button>
+                  </form>
+                </td>
+                {% endif %}
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}<p class="muted small">—</p>{% endif %}
+      </div>
+    </div>
+  </details>
+
+  <details class="evidence-details" open>
+    <summary><strong>Timeline de la campaña</strong></summary>
+    {% if evidence.get('timeline') %}
+    <div id="campaign-timeline-chart" class="chart" aria-label="Eventos por minuto"></div>
+    <script type="application/json" id="campaign-timeline-data">{{ evidence.get('timeline')|tojson }}</script>
+    {% else %}<p class="muted small">Sin puntos de timeline.</p>{% endif %}
+  </details>
+
+  {% if evidence.get('rules_detail') %}
+  <details class="evidence-details" open>
+    <summary><strong>Reglas WAF disparadas</strong></summary>
+    <table class="data">
+      <thead><tr><th>Rule ID</th><th>Conteo</th></tr></thead>
+      <tbody>
+        {% for rd in evidence.get('rules_detail', []) %}
+        <tr><td class="mono small">{{ rd.get('rule_id') }}{% if rd.get('rule_id') not in (campaign.rule_id or '') %} <span class="muted">(no coincide con la regla de la campaña)</span>{% endif %}</td><td class="mono small">{{ rd.get('count', 0) }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+  {% endif %}
+
+  {% if evidence.get('campaign_history') %}
+  <details class="evidence-details" open>
+    <summary><strong>Historial 90 días de las top IPs en otras zonas del tenant</strong></summary>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>Zona</th><th>IP</th><th>Eventos</th><th>Primera vez</th><th>Última vez</th></tr></thead>
+        <tbody>
+          {% for h in evidence.get('campaign_history', [])[:30] %}
+          <tr>
+            <td class="small">{{ h.get('domain') or h.get('zone_id') }}</td>
+            <td class="mono small">{{ h.get('ip', '') }}</td>
+            <td class="mono small">{{ h.get('count', 0) }}</td>
+            <td class="mono small">{{ h.get('first_seen') or '—' }}</td>
+            <td class="mono small">{{ h.get('last_seen') or '—' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+
+  {% if evidence.get('raw_events') %}
+  <details class="evidence-details">
+    <summary><strong>Muestra de eventos crudos</strong> (últimos 50 de {{ evidence.get('raw_events')|length }})</summary>
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>Hora (UTC)</th><th>IP</th><th>País</th><th>Path</th><th>User-Agent</th><th>Action</th><th>Rule</th></tr></thead>
+        <tbody>
+          {% for ev in (evidence.get('raw_events') or [])|sort(attribute='datetime', reverse=true) %}
+          {% if loop.index <= 50 %}
+          <tr>
+            <td class="mono small">{{ ev.get('datetime') or '—' }}</td>
+            <td class="mono small">{{ ev.get('ip', '') }}</td>
+            <td class="small">{{ ev.get('country') or '—' }}</td>
+            <td class="mono path small" title="{{ ev.get('path', '') }}">{{ ev.get('path', '') }}</td>
+            <td class="small path" title="{{ ev.get('user_agent', '') }}">{{ (ev.get('user_agent') or '—')[:80] }}</td>
+            <td class="small">{{ ev.get('action') or '—' }}</td>
+            <td class="small mono">{{ ev.get('rule_id') or '—' }}</td>
+          </tr>
+          {% endif %}
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </details>
+  {% endif %}
+
+  {% if evidence.get('limitations') %}
+  <p class="small muted">Limitaciones: {{ evidence.get('limitations')|join(' · ') }}</p>
+  {% endif %}
+  {% if evidence.get('warnings') %}
+  <p class="alert alert-error small">Avisos de la evidencia: {{ evidence.get('warnings')|join(' · ') }}</p>
+  {% endif %}
+  {% elif evidence_error %}
+  <p class="muted">{{ evidence_error }}</p>
+  {% else %}
+  <p class="muted">Sin evidencia detallada disponible.</p>
+  {% endif %}
+</section>
+
 <section class="card" id="chat">
   <h2>Chat de ampliación del análisis</h2>
   <p class="muted small">Hilo append-only: las respuestas nuevas se añaden al final y nunca modifican el informe ni los mensajes anteriores. Si una respuesta contradice o matiza algo previo, se marca como «Corrección/Matiz».</p>
@@ -435,4 +637,6 @@
 {% endblock %}
 {% block scripts %}
 <script src="/static/ai_job.js" defer></script>
+<script src="/static/echarts.min.js" defer></script>
+<script src="/static/campaign_chart.js" defer></script>
 {% endblock %}

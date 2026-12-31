@@ -394,6 +394,32 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
             )
 
 
+def test_derive_attack_routes_ordena_paths_por_primera_aparicion_y_limita():
+    raw = [
+        {"datetime": "2026-12-26T22:02:00Z", "ip": "9.9.9.9", "path": "/b", "asn": 1, "asn_name": "X", "country": "US"},
+        {"datetime": "2026-12-26T22:00:00Z", "ip": "1.2.3.4", "path": "/a", "asn": 9009, "asn_name": "M247", "country": "RU"},
+        {"datetime": "2026-12-26T22:01:00Z", "ip": "1.2.3.4", "path": "/b", "asn": 9009, "asn_name": "M247", "country": "RU"},
+        {"datetime": "2026-12-26T22:03:00Z", "ip": "1.2.3.4", "path": "/a", "asn": 9009, "asn_name": "M247", "country": "RU"},
+        {"datetime": "2026-12-26T22:04:00Z", "ip": "1.2.3.4", "path": "", "asn": 9009, "asn_name": "M247", "country": "RU"},
+        {"datetime": "2026-12-26T22:05:00Z", "ip": "5.6.7.8", "path": "/only-one", "asn": 2, "asn_name": "Y", "country": "NL"},
+    ]
+    routes = correlation.derive_attack_routes(raw, limit_ips=10, limit_steps=12)
+    # Ordenadas por nº de eventos (1.2.3.4 tiene 4, 9.9.9.9 y 5.6.7.8 uno cada una)
+    assert routes[0]["ip"] == "1.2.3.4" and routes[0]["events"] == 4
+    assert routes[0]["asn"] == 9009 and routes[0]["country"] == "RU"
+    assert [s["path"] for s in routes[0]["steps"]] == ["/a", "/b"]  # /a se repite pero va primero
+    assert routes[0]["steps"][0]["count"] == 2 and routes[0]["steps"][0]["first_seen"] == "2026-12-26T22:00:00Z"
+    assert routes[0]["steps_total"] == 2
+    # Límites
+    assert correlation.derive_attack_routes(raw, limit_ips=1)[0]["ip"] == "1.2.3.4"
+    assert len(correlation.derive_attack_routes(raw, limit_ips=1)[0]["steps"]) >= 1
+    # Sin eventos o sin paths
+    assert correlation.derive_attack_routes([]) == []
+    assert correlation.derive_attack_routes(None) == []
+    only_empty = [{"datetime": "2026-12-26T22:00:00Z", "ip": "1.2.3.4", "path": ""}]
+    assert correlation.derive_attack_routes(only_empty) == []
+
+
 def test_ensure_schema_en_bd_nueva_aplica_migracion_y_crea_indice_unico(tmp_path):
     eng = create_engine(f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}")
     applied = migrations.ensure_schema(eng)

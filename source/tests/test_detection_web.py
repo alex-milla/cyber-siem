@@ -113,6 +113,72 @@ def test_detalle_campana_antigua_sin_selectores_sigue_funcionando(env):
     assert "No se ha podido calcular el contexto" in r.text  # fake sin filas de contexto
 
 
+def test_detalle_campana_muestra_evidencia_detallada(env):
+    cid = _add_detected_campaign(env)
+    t0 = datetime(2026, 12, 26, 22, 0, tzinfo=timezone.utc)
+    env.ch.related_rows = [("zone-aie", "1.2.3.4", 3, t0, t0 + timedelta(minutes=5))]
+    env.ch.context_rows = [
+        ("min(datetime) AS first_seen", [
+            ("1.2.3.4", 9009, "M247", "RU", 900, t0, t0 + timedelta(minutes=20)),
+        ]),
+        ("SELECT rule_id", [("wp-login-bruteforce", 1270), ("managed_challenge", 4)]),
+        ("ORDER BY datetime ASC", [
+            (t0, "1.2.3.4", 9009, "M247", "RU", "", "/wp-login.php", "ARTEX-Scanner/1.2", 0, "block", "wp-login-bruteforce"),
+            (t0 + timedelta(minutes=1), "1.2.3.4", 9009, "M247", "RU", "", "/xmlrpc.php", "ARTEX-Scanner/1.2", 0, "block", "wp-login-bruteforce"),
+            (t0 + timedelta(minutes=2), "1.2.3.4", 9009, "M247", "RU", "", "/wp-login.php", "ARTEX-Scanner/1.2", 0, "block", "wp-login-bruteforce"),
+        ]),
+        ("SELECT uniqExact(client_ip)", [(1,)]),
+        ("SELECT count()", [(1274,)]),
+        ("GROUP BY client_ip", [("1.2.3.4", 900)]),
+        ("GROUP BY asn", [(9009, "M247", 1, 1274)]),
+        ("GROUP BY path", [("/wp-login.php", 1000), ("/xmlrpc.php", 274)]),
+        ("GROUP BY user_agent", [("ARTEX-Scanner/1.2", 900), ("Go-http-client/2.0", 374)]),
+        ("GROUP BY method", [("", 1274)]),
+        ("GROUP BY action", [("block", 1270), ("managed_challenge", 4)]),
+        ("GROUP BY country", [("RU", 1274)]),
+        ("toStartOfMinute(datetime)", [(t0, 900), (t0 + timedelta(minutes=1), 374)]),
+    ]
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    text = r.text
+    assert "Evidencia de la campaña" in text
+    # Top atacantes: IP, ASN/país/conteo, botón IoC y enlace a /events con la ventana
+    assert "Top atacantes (IPs)" in text
+    assert "AS9009" in text and "M247" in text and "RU" in text
+    assert "/events?ip=1.2.3.4&amp;from=2026-12-26&amp;to=2026-12-26" in text
+    # Rutas de ataque derivadas: secuencia temporal de paths de la IP
+    assert "Rutas de ataque derivadas" in text
+    assert "route-step" in text and "/wp-login.php" in text and "/xmlrpc.php" in text
+    # Paths y UAs con conteos y botones IoC
+    assert "Paths y User-Agents con conteos" in text
+    assert "User-Agents" in text and "ARTEX-Scanner/1.2" in text and "Go-http-client/2.0" in text
+    # Timeline embebido para echarts
+    assert 'id="campaign-timeline-chart"' in text and 'id="campaign-timeline-data"' in text
+    assert "/static/campaign_chart.js" in text and "/static/echarts.min.js" in text
+    # Reglas WAF, historial 90 días y muestra de eventos crudos
+    assert "Reglas WAF disparadas" in text and "wp-login-bruteforce" in text
+    assert "Historial 90 días" in text and "aiexplore.tech" in text
+    assert "Muestra de eventos crudos" in text
+    assert 'name="type" value="path_pattern"' in text and 'name="type" value="user_agent"' in text
+    assert 'name="type" value="ip"' in text and 'name="value" value="1.2.3.4"' in text
+
+
+def test_detalle_campana_evidencia_degrada_si_clickhouse_falla(env):
+    cid = _add_detected_campaign(env)
+    # Sin filas de contexto el fake lanza en la primera consulta: contexto y evidencia caen sin romper
+    env.login("admin")
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "No se ha podido calcular el contexto" in r.text
+    assert "Evidencia de la campaña" in r.text  # la sección existe aunque no haya datos
+    # ClickHouse caído: mensaje específico de evidencia
+    env.ch_available = False
+    r = env.client.get(f"/campaigns/{cid}")
+    assert r.status_code == 200
+    assert "ClickHouse no disponible: no se puede calcular la evidencia detallada" in r.text
+
+
 def test_cli_deteccion_help_y_reglas_validas(tmp_path):
     # --help no toca red ni BD
     res = subprocess.run(

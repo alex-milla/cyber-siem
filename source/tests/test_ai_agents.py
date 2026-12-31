@@ -83,6 +83,8 @@ class EvidenceFakeCH:
             return FakeResult([("block", self.n_events)])
         if "GROUP BY country" in flat:
             return FakeResult([("RU", 15), ("US", 10)])
+        if "GROUP BY rule_id" in flat:
+            return FakeResult([("sensitive-path-probe", 20), ("9ce4e284ff2a486aaa37d642bff5a079", 5)])
         if "GROUP BY bucket" in flat:
             return FakeResult([(T0, 20), (T0 + timedelta(minutes=1), 5)])
         if "ORDER BY datetime ASC" in flat:
@@ -171,6 +173,7 @@ def test_build_campaign_evidence_agrega_logs_crudos_e_historial(tmp_path):
         assert ev["paths_detail"][0] == {"path": "/wp-config.php.bak", "count": 20}
         assert ev["user_agents_detail"][0]["count"] == 15
         assert ev["timeline"] and ev["timeline"][0]["count"] == 20
+        assert ev["rules_detail"] and ev["rules_detail"][0]["rule_id"] == "sensitive-path-probe"
         assert ev["campaign_history"][0]["domain"] == "aiexplore.tech"
         assert ev["coverage"]["events_total"] == 25 and ev["coverage"]["unique_ips_exact"] == 2
         assert any("method" in x.lower() for x in ev["limitations"])

@@ -42,7 +42,7 @@ from app.models import (
 )
 from app.scope import Scope, resolve_scope
 from app.templating import IOC_SOURCES, IOC_TYPES, render
-from app.timeutils import iso_z, utcnow
+from app.timeutils import ensure_utc, iso_z, utcnow
 from app.version import current_version, is_newer, normalize_version
 from reports import weekly as weekly_reports
 
@@ -473,8 +473,12 @@ def _render_campaign_detail(
     # Contexto agregado de la campaña (fase 3): top ASNs, paths, UAs, IoCs...
     context: dict[str, Any] | None = None
     context_error: str | None = None
+    evidence: dict[str, Any] | None = None
+    evidence_error: str | None = None
+    attack_routes: list[dict[str, Any]] = []
     if ch is None:
         context_error = "ClickHouse no disponible: no se puede calcular el contexto de la campaña."
+        evidence_error = "ClickHouse no disponible: no se puede calcular la evidencia detallada."
     else:
         try:
             from detection import correlation as detection_correlation
@@ -483,6 +487,18 @@ def _render_campaign_detail(
         except Exception:  # noqa: BLE001 - el detalle debe seguir funcionando sin contexto
             logger.exception("campaign_detail: no se pudo construir el contexto de %s", campaign_id)
             context_error = "No se ha podido calcular el contexto de la campaña en ClickHouse."
+        else:
+            try:
+                from detection import correlation as detection_correlation
+
+                evidence = detection_correlation.build_campaign_evidence(
+                    campaign_id, session=session, ch=ch, max_events=600
+                )
+                attack_routes = detection_correlation.derive_attack_routes(evidence.get("raw_events") or [])
+            except Exception:  # noqa: BLE001 - la ficha debe seguir funcionando sin evidencia detallada
+                logger.exception("campaign_detail: no se pudo construir la evidencia de %s", campaign_id)
+                evidence = None
+                evidence_error = "No se ha podido calcular la evidencia detallada de la campaña en ClickHouse."
 
     analysis = session.exec(
         select(AiAnalysis)
@@ -564,6 +580,8 @@ def _render_campaign_detail(
         "ip": "ip", "asn": "asn", "domain": "domain", "user_agent": "user_agent",
         "path": "path_pattern", "path_pattern": "path_pattern", "user-agent": "user_agent",
     }
+    ev_started = ensure_utc(campaign.started_at)
+    ev_ended = ensure_utc(campaign.ended_at or campaign.started_at)
     return render(
         request,
         "campaign.html",
@@ -578,6 +596,11 @@ def _render_campaign_detail(
             "payload": payload,
             "context": context,
             "context_error": context_error,
+            "evidence": evidence,
+            "evidence_error": evidence_error,
+            "attack_routes": attack_routes,
+            "events_from": ev_started.strftime("%Y-%m-%d"),
+            "events_to": ev_ended.strftime("%Y-%m-%d"),
             "can_edit": user.role in ("admin", "analyst"),
             "manual_statuses": MANUAL_CAMPAIGN_STATUSES,
             "zone_domains": domain_by_id,
