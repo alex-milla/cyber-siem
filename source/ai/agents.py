@@ -717,17 +717,6 @@ def _fit_payload(payload: dict[str, Any], budget: int, build: Callable[[dict[str
     return text
 
 
-def _has_fallback_material(extraction: dict[str, Any], osint: dict[str, Any] | None) -> bool:
-    """Hay datos suficientes de agentes previos para un informe de respaldo útil."""
-    if extraction and extraction.get("status", "ok") == "ok" and (
-        extraction.get("indicators") or extraction.get("behaviors") or extraction.get("evidence")
-    ):
-        return True
-    if osint and (osint.get("findings") or osint.get("known_campaigns")):
-        return True
-    return False
-
-
 def _fallback_analysis_payload(
     evidence: dict[str, Any],
     extraction: dict[str, Any],
@@ -930,11 +919,10 @@ def run_analyst(
             if not isinstance(validated, CampaignAnalysis):
                 raise registry._ai_error("La tarea de análisis no ha devuelto un CampaignAnalysis")
         except Exception as exc2:  # noqa: BLE001
+            # El analista nunca deja el job sin informe: si el modelo no cumple el
+            # contrato JSON de CampaignAnalysis, se guarda el informe determinista
+            # construido con la evidencia de la campaña (haya o no extracción/OSINT).
             fallback_reason = f"{type(exc2).__name__}: {exc2}"
-            if not _has_fallback_material(extraction, osint):
-                raise registry._ai_error(
-                    f"Toda la cadena 'analisis_profundo' falló. Último error: {fallback_reason}"
-                ) from exc2
             logger.warning("analista %s: informe de respaldo automático (%s)", campaign_id, fallback_reason)
             _emit(progress_cb, "informe de respaldo", 1, 1, 88)
             fallback_data = _fallback_analysis_payload(ev, extraction, osint, fallback_reason)

@@ -383,11 +383,17 @@ def test_analyze_campaign_errores(tmp_path, monkeypatch):
         def failing_run_task(*args, **kwargs):
             raise AiError("Toda la cadena falló")
 
+        # v0.0.0.16: si la cadena IA falla, el analista guarda el informe de respaldo
+        # determinista con la evidencia (el job nunca queda sin resultado).
         monkeypatch.setattr(ai_router, "run_task", failing_run_task)
-        with pytest.raises(AiError, match="cadena"):
-            ai_router.analyze_campaign("cmp-ai-new", session=s, ch=FakeContextCH())
-        assert s.get(Campaign, "cmp-ai-new").status == "new"
-        assert s.exec(select(AiAnalysis)).all() == []
+        fallback_analysis = ai_router.analyze_campaign("cmp-ai-new", session=s, ch=FakeContextCH())
+        assert fallback_analysis.provider == "fallback"
+        payload = json.loads(fallback_analysis.payload)
+        assert payload["analysis_fallback"] is True
+        assert payload["verdict"] == "unknown" and payload["confidence"] == 0.0
+        assert s.get(Campaign, "cmp-ai-new").status == "analyzed"
+        saved = s.exec(select(AiAnalysis).where(AiAnalysis.campaign_id == "cmp-ai-new")).all()
+        assert len(saved) == 1 and saved[0].provider == "fallback"
 
 
 def test_triage_campaigns(tmp_path, monkeypatch):

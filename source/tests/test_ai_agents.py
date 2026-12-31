@@ -798,11 +798,30 @@ def test_run_analyst_reintento_compacto_y_fallback(tmp_path, monkeypatch):
         assert p2["analysis_fallback"] is True and p2["coverage"].get("fallback") is True
         assert len(calls) == 2 and s.get(Campaign, "cmp-1").status == "analyzed"
 
-        # 3) Sin material previo (extractor error) se mantiene el fallo
+        # 3) Sin material previo (extractor error) el respaldo se construye solo con la evidencia:
+        #    el job de análisis nunca se queda sin informe.
         calls.clear()
         err_art = agents.save_error_artifact(s, "cmp-1", "extractor_indicadores", "falló")
-        with pytest.raises(AiError, match="cadena"):
-            agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=err_art)
+        a3 = agents.run_analyst("cmp-1", session=s, ch=ch, extraction_artifact=err_art)
+        p3 = json.loads(a3.payload)
+        assert a3.provider == "fallback" and p3["analysis_fallback"] is True
+        assert p3["verdict"] == "unknown" and p3["confidence"] == 0.0
+        assert p3["indicators"] == [] and p3["ioc_candidates"] == []
+        assert "Informe automático de respaldo" in p3["summary"]
+        assert "Paths más solicitados" in p3["narrative"] and "/wp-config.php.bak" in p3["narrative"]
+        assert p3["limitations"] and p3["coverage"].get("fallback") is True
+        assert s.get(Campaign, "cmp-1").status == "analyzed"
+
+
+def test_system_prompt_analista_incluye_esqueleto_del_contrato():
+    """El prompt debe mostrar el objeto CampaignAnalysis literal, no solo prosa."""
+    prompt = ai_router.SYSTEM_PROMPT
+    assert "EJEMPLO DE SALIDA" in prompt
+    assert '{"verdict":"' in prompt
+    for key in ('"verdict"', '"confidence"', '"campaign_type"', '"severity"', '"narrative"',
+                '"false_positive_risk"', '"indicators"', '"recommended_actions"', '"ioc_candidates"'):
+        assert key in prompt
+    assert "nunca un array" in prompt.lower() or "nunca un array [...]" in prompt
 
 
 # --------------------------------------------------------------------------- migración 5
