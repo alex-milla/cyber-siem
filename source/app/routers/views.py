@@ -470,7 +470,10 @@ def _render_campaign_detail(
     if campaign is None:  # defensivo: no debería ocurrir tras validar el ámbito
         raise HTTPException(status_code=404, detail="Campaña no encontrada")
 
-    # Contexto agregado de la campaña (fase 3): top ASNs, paths, UAs, IoCs...
+    # Evidencia de la campaña (una sola pasada por render, v0.0.0.18):
+    # `build_campaign_evidence` ya incluye el contexto base, así que la sección
+    # «Contexto» se alimenta de la misma estructura sin repetir sus consultas.
+    # Si la evidencia falla se degrada a intentar solo el contexto (como antes).
     context: dict[str, Any] | None = None
     context_error: str | None = None
     evidence: dict[str, Any] | None = None
@@ -480,25 +483,30 @@ def _render_campaign_detail(
         context_error = "ClickHouse no disponible: no se puede calcular el contexto de la campaña."
         evidence_error = "ClickHouse no disponible: no se puede calcular la evidencia detallada."
     else:
+        from detection import correlation as detection_correlation
+
         try:
-            from detection import correlation as detection_correlation
-
-            context = detection_correlation.build_campaign_context(campaign_id, session=session, ch=ch)
-        except Exception:  # noqa: BLE001 - el detalle debe seguir funcionando sin contexto
-            logger.exception("campaign_detail: no se pudo construir el contexto de %s", campaign_id)
-            context_error = "No se ha podido calcular el contexto de la campaña en ClickHouse."
-        else:
+            evidence = detection_correlation.build_campaign_evidence(
+                campaign_id, session=session, ch=ch, max_events=600
+            )
+        except Exception:  # noqa: BLE001 - la ficha debe seguir funcionando sin evidencia
+            logger.exception("campaign_detail: no se pudo construir la evidencia de %s", campaign_id)
+            evidence = None
+            evidence_error = "No se ha podido calcular la evidencia detallada de la campaña en ClickHouse."
             try:
-                from detection import correlation as detection_correlation
-
-                evidence = detection_correlation.build_campaign_evidence(
-                    campaign_id, session=session, ch=ch, max_events=600
-                )
+                context = detection_correlation.build_campaign_context(campaign_id, session=session, ch=ch)
+            except Exception:  # noqa: BLE001 - el detalle debe seguir funcionando sin contexto
+                logger.exception("campaign_detail: no se pudo construir el contexto de %s", campaign_id)
+                context_error = "No se ha podido calcular el contexto de la campaña en ClickHouse."
+        else:
+            # La evidencia extiende el contexto (mismas claves + detalle), así que
+            # la sección «Contexto de la campaña» reutiliza estos datos.
+            context = evidence
+            try:
                 attack_routes = detection_correlation.derive_attack_routes(evidence.get("raw_events") or [])
-            except Exception:  # noqa: BLE001 - la ficha debe seguir funcionando sin evidencia detallada
-                logger.exception("campaign_detail: no se pudo construir la evidencia de %s", campaign_id)
-                evidence = None
-                evidence_error = "No se ha podido calcular la evidencia detallada de la campaña en ClickHouse."
+            except Exception:  # noqa: BLE001 - las rutas son un extra, nunca rompen la ficha
+                logger.exception("campaign_detail: no se pudieron derivar las rutas de %s", campaign_id)
+                attack_routes = []
 
     analysis = session.exec(
         select(AiAnalysis)

@@ -32,6 +32,9 @@ CONTEXT_MAX_IPS = 5000
 MAX_IOC_MATCHES = 20
 MAX_UA_PATHS = 20
 IOC_PREFIX = {"ip": "ip", "asn": "asn", "user_agent": "ua", "path_pattern": "path", "domain": "domain"}
+# Máximo de puntos del timeline de una campaña; el bucket (minuto/hora/día) se
+# adapta a la ventana para cubrir SIEMPRE la campaña completa (v0.0.0.18).
+TIMELINE_MAX_POINTS = 240
 
 
 # --------------------------------------------------------------------------- correlación pura
@@ -613,14 +616,21 @@ def build_campaign_evidence(
     ch: Any = None,
     max_events: int = 600,
     max_ips: int = 200,
+    baseline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evidencia completa de una campaña para los agentes IA (v0.0.0.9).
 
     Parte del contexto agregado (`build_campaign_context`) y añade detalle de
-    IPs/ASNs/paths/UAs con conteos, timeline por minuto, una muestra de eventos
-    crudos de los logs e historial de indicadores en el mismo tenant. Las
-    consultas complementarias degradan con `warnings` si fallan; las consultas
-    base (conteo de eventos, etc.) sí propagan el error.
+    IPs/ASNs/paths/UAs con conteos, timeline con bucket adaptativo a la ventana,
+    una muestra de eventos crudos de los logs e historial de indicadores en el
+    mismo tenant. Las consultas complementarias degradan con `warnings` si
+    fallan; las consultas base (conteo de eventos, etc.) sí propagan el error.
+
+    v0.0.0.18: `baseline` permite reutilizar un contexto ya calculado (no se
+    repiten sus consultas) y la muestra de eventos crudos pasa de «los primeros
+    N por fecha» a un **muestreo equidistribuido** (1 de cada N a lo largo de la
+    ventana) cuando la campaña tiene más eventos que `max_events`, con respaldo
+    al comportamiento antiguo si ClickHouse no soporta window functions.
     """
     own_session = session is None
     session = session or get_sqlite_session()
@@ -634,7 +644,7 @@ def build_campaign_evidence(
         if ch is None:
             ch = get_clickhouse_client()
 
-        baseline = build_campaign_context(campaign_id, session=session, ch=ch)
+        baseline = baseline if baseline is not None else build_campaign_context(campaign_id, session=session, ch=ch)
         started = ensure_utc(campaign.started_at)
         ended = ensure_utc(campaign.ended_at or campaign.started_at)
         selector: Any = None
@@ -730,24 +740,58 @@ def build_campaign_evidence(
         if not uas_detail:
             uas_detail = [{"user_agent": u, "count": 0} for u in baseline.get("user_agents", [])]
 
-        # --- timeline por minuto
+        # --- timeline con bucket adaptativo a la ventana (v0.0.0.18)
+        # Hasta 4 h -> minuto; hasta 10 días -> hora; más -> día. Así los
+        # TIMELINE_MAX_POINTS puntos cubren la campaña completa en vez de
+        # quedarse con las primeras 4 horas de una campaña larga.
+        window_seconds = max(0.0, (ended - started).total_seconds())
+        if window_seconds <= TIMELINE_MAX_POINTS * 60:
+            bucket_fn, timeline_bucket = "toStartOfMinute", "minute"
+        elif window_seconds <= TIMELINE_MAX_POINTS * 3600:
+            bucket_fn, timeline_bucket = "toStartOfHour", "hour"
+        else:
+            bucket_fn, timeline_bucket = "toStartOfDay", "day"
         timeline: list[dict[str, Any]] = []
         for r in q(
-            f"SELECT toStartOfMinute(datetime) AS bucket, count() AS n FROM siem.events "
-            f"WHERE {where} GROUP BY bucket ORDER BY bucket LIMIT 240", label="timeline",
+            f"SELECT {bucket_fn}(datetime) AS bucket, count() AS n FROM siem.events "
+            f"WHERE {where} GROUP BY bucket ORDER BY bucket LIMIT {TIMELINE_MAX_POINTS}", label="timeline",
         ):
             if r and r[0] is not None:
                 timeline.append({"minute": _iso_any(r[0]), "count": int(r[1] or 0) if len(r) > 1 else 0})
 
-        # --- muestra de eventos crudos (logs) para los agentes
+        # --- muestra de eventos crudos (logs) para los agentes (v0.0.0.18)
+        # Si la campaña tiene más eventos que `max_events`, se toma 1 de cada N
+        # a lo largo de TODA la ventana (equidistribuido) en vez de los primeros
+        # N por fecha, que sesgaban rutas de ataque y muestra al principio.
         max_events = max(1, min(int(max_events), 5000))
+        raw_cols = ("datetime, client_ip, asn, asn_name, country, method, path, user_agent, "
+                    "status, action, rule_id")
+        events_total_now = int(baseline.get("events") or campaign.event_count or 0)
+        sample_mode = "none"
+        sample_step = 0
+        raw_rows: list[Any] = []
+        if events_total_now > max_events:
+            sample_step = (events_total_now + max_events - 1) // max_events
+            stride_rows = q(
+                f"SELECT {raw_cols} FROM (SELECT {raw_cols}, "
+                "row_number() OVER (ORDER BY datetime, client_ip, path) AS _rn "
+                f"FROM siem.events WHERE {where}) WHERE modulo(_rn, {{step:UInt64}}) = 0 "
+                f"ORDER BY datetime ASC LIMIT {max_events}",
+                {**params, "step": sample_step},
+                label="eventos_crudos_muestreo",
+            )
+            if stride_rows:
+                raw_rows = stride_rows
+                sample_mode = "stride"
+        if not raw_rows:
+            raw_rows = q(
+                f"SELECT {raw_cols} FROM siem.events WHERE {where} ORDER BY datetime ASC "
+                f"LIMIT {max_events}",
+                label="eventos_crudos",
+            )
+            if raw_rows:
+                sample_mode = "head" if events_total_now > max_events else "all"
         raw_events: list[dict[str, Any]] = []
-        raw_rows = q(
-            "SELECT datetime, client_ip, asn, asn_name, country, method, path, user_agent, "
-            "status, action, rule_id FROM siem.events WHERE " + where + " ORDER BY datetime ASC "
-            f"LIMIT {max_events}",
-            label="eventos_crudos",
-        )
         for r in raw_rows:
             if not r:
                 continue
@@ -809,6 +853,17 @@ def build_campaign_evidence(
 
         events_total = int(baseline.get("events") or campaign.event_count or 0)
         events_sampled = len(raw_events)
+        if sample_mode == "stride":
+            sample_strategy = (
+                f"muestreo equidistribuido: {events_sampled} de {events_total} "
+                f"(1 de cada {sample_step} a lo largo de la ventana)"
+            )
+        elif sample_mode == "head" and events_sampled:
+            sample_strategy = f"primeros {events_sampled} de {events_total} por fecha"
+        elif events_sampled:
+            sample_strategy = "todos"
+        else:
+            sample_strategy = "solo agregados"
         limitations: list[str] = [
             "Los logs de firewall de Cloudflare (firewallEventsAdaptive) no incluyen método HTTP, "
             "status, cuerpo, cabeceras ni payload: si method/status están vacíos no se pueden inferir.",
@@ -816,18 +871,27 @@ def build_campaign_evidence(
         if events_sampled == 0 and events_total > 0:
             limitations.append("No se pudo obtener la muestra de eventos crudos; el análisis se basa en agregados.")
         elif events_total > events_sampled:
-            limitations.append(
-                f"Muestra de {events_sampled} eventos crudos de {events_total} totales "
-                f"(primeros por fecha); el resto solo está representado en los agregados."
-            )
+            if sample_mode == "stride":
+                limitations.append(
+                    f"Muestra de {events_sampled} eventos crudos de {events_total} totales, "
+                    f"equidistribuidos a lo largo de la ventana (1 de cada {sample_step}); "
+                    "el resto solo está representado en los agregados."
+                )
+            else:
+                limitations.append(
+                    f"Muestra de {events_sampled} eventos crudos de {events_total} totales "
+                    f"(primeros por fecha); el resto solo está representado en los agregados."
+                )
         coverage = {
             "events_total": events_total,
             "events_sampled": events_sampled,
-            "sample_strategy": "todos" if events_sampled >= events_total and events_sampled > 0
-            else (f"primeros {events_sampled} de {events_total} por fecha" if events_sampled else "solo agregados"),
+            "sample_mode": sample_mode,
+            "sample_step": sample_step,
+            "sample_strategy": sample_strategy,
             "ips_listed": len(ips),
             "unique_ips_exact": unique_exact,
             "timeline_points": len(timeline),
+            "timeline_bucket": timeline_bucket,
         }
         out: dict[str, Any] = dict(baseline)
         out.update({

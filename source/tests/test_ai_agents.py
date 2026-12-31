@@ -104,6 +104,39 @@ class EvidenceFakeCH:
         raise AssertionError("consulta inesperada en EvidenceFakeCH: " + flat)
 
 
+class StrideFakeCH(EvidenceFakeCH):
+    """Fake con más eventos totales que la muestra para forzar el muestreo equidistribuido (v0.0.0.18)."""
+
+    def __init__(self, total: int = 1500, *, fail_stride: bool = False):
+        super().__init__(n_events=25)
+        self.total = total
+        self.fail_stride = fail_stride
+        self.saw_stride = False
+        self.saw_head = False
+
+    def query(self, sql, parameters=None, **kwargs):
+        flat = " ".join(sql.split())
+        if flat.startswith("SELECT count() FROM siem.events"):
+            return FakeResult([(self.total,)])
+        if "row_number() OVER" in flat:
+            self.saw_stride = True
+            if self.fail_stride:
+                raise RuntimeError("window functions are not supported")
+            step = int((parameters or {}).get("step") or 1)
+            rows = []
+            for i in range(0, self.total, step):
+                rows.append((
+                    T0 + timedelta(seconds=i), "1.2.3.4" if i % 2 else "5.6.7.8",
+                    9009, "M247", "RU" if i % 2 else "US", "", f"/wp-config.php.{i % 3}",
+                    "Mozilla/5.0 (X11; Linux x86_64)" if i % 2 else "ARTEX/1.0",
+                    0, "block", "sensitive-path-probe",
+                ))
+            return FakeResult(rows)
+        if "ORDER BY datetime ASC" in flat:
+            self.saw_head = True
+        return super().query(sql, parameters=parameters, **kwargs)
+
+
 def make_db(tmp_path, *, context_tokens: int = 4096, web_search: bool = True):
     db = tmp_path / "agents.db"
     eng = create_engine(f"sqlite:///{db.as_posix()}")
@@ -178,6 +211,83 @@ def test_build_campaign_evidence_agrega_logs_crudos_e_historial(tmp_path):
         assert ev["coverage"]["events_total"] == 25 and ev["coverage"]["unique_ips_exact"] == 2
         assert any("method" in x.lower() for x in ev["limitations"])
         assert ev["methods"] == [""] or isinstance(ev["methods"], list)
+        # v0.0.0.18: bucket y modo de muestreo siempre presentes en coverage
+        assert ev["coverage"]["timeline_bucket"] == "minute"
+        assert ev["coverage"]["sample_mode"] == "all" and ev["coverage"]["sample_step"] == 0
+
+
+def test_build_campaign_evidence_muestrea_equidistribuido_si_sobran_eventos(tmp_path):
+    """Con más eventos que la muestra: 1 de cada N en vez de los primeros N (v0.0.0.18)."""
+    eng = make_db(tmp_path)
+    ch = StrideFakeCH(total=1500)
+    with Session(eng) as s:
+        ev = agents._get_evidence("cmp-1", s, ch)
+        assert ch.saw_stride and not ch.saw_head
+        assert ev["coverage"]["sample_mode"] == "stride"
+        assert ev["coverage"]["sample_step"] == 3  # ceil(1500/600)
+        assert ev["events_total"] == 1500 and len(ev["raw_events"]) == 500
+        assert "1 de cada 3" in ev["sample_strategy"]
+        assert any("equidistribuidos" in x for x in ev["limitations"])
+        # la muestra cubre toda la ventana (stride 1 de cada 3 sobre 1500 eventos):
+        # primer evento del intervalo, salto de 3s entre filas y último cerca del final
+        assert ev["raw_events"][0]["datetime"] == "2026-12-27T10:00:00Z"
+        assert ev["raw_events"][1]["datetime"] == "2026-12-27T10:00:03Z"
+        assert ev["raw_events"][-1]["datetime"] == "2026-12-27T10:24:57Z"
+
+
+def test_build_campaign_evidence_stride_no_soportado_cae_a_primeros(tmp_path):
+    """Si ClickHouse no soporta window functions: respaldo a los primeros N con aviso."""
+    eng = make_db(tmp_path)
+    ch = StrideFakeCH(total=1500, fail_stride=True)
+    with Session(eng) as s:
+        ev = agents._get_evidence("cmp-1", s, ch)
+        assert ch.saw_stride and ch.saw_head
+        assert ev["coverage"]["sample_mode"] == "head"
+        assert ev["sample_strategy"].startswith("primeros")
+        assert any("eventos_crudos_muestreo" in w for w in ev["warnings"])
+
+
+def test_build_campaign_evidence_timeline_adaptativo_por_ventana(tmp_path):
+    """Ventanas largas usan bucket hora/día para cubrir la campaña completa."""
+    from detection import correlation
+
+    eng = make_db(tmp_path)
+    ch = EvidenceFakeCH(25)
+    with Session(eng) as s:
+        camp = s.get(Campaign, "cmp-1")
+        camp.ended_at = T0 + timedelta(days=3)
+        s.add(camp)
+        s.commit()
+        ev = correlation.build_campaign_evidence("cmp-1", session=s, ch=ch)
+        assert ev["coverage"]["timeline_bucket"] == "hour"
+        assert any("toStartOfHour" in q for q in ch.queries)
+
+    ch2 = EvidenceFakeCH(25)
+    with Session(eng) as s:
+        camp = s.get(Campaign, "cmp-1")
+        camp.ended_at = T0 + timedelta(days=20)
+        s.add(camp)
+        s.commit()
+        ev2 = correlation.build_campaign_evidence("cmp-1", session=s, ch=ch2)
+        assert ev2["coverage"]["timeline_bucket"] == "day"
+        assert any("toStartOfDay" in q for q in ch2.queries)
+
+
+def test_build_campaign_evidence_reutiliza_baseline_sin_repetir_consultas(tmp_path):
+    """`baseline` evita re-ejecutar el contexto (una sola consulta de conteo)."""
+    from detection import correlation
+
+    eng = make_db(tmp_path)
+    ch = EvidenceFakeCH(25)
+    with Session(eng) as s:
+        ctx = correlation.build_campaign_context("cmp-1", session=s, ch=ch)
+        count_queries = [q for q in ch.queries if q.startswith("SELECT count() FROM siem.events")]
+        assert len(count_queries) == 1
+        ev = correlation.build_campaign_evidence("cmp-1", session=s, ch=ch, baseline=ctx)
+        count_queries = [q for q in ch.queries if q.startswith("SELECT count() FROM siem.events")]
+        assert len(count_queries) == 1  # no se ha repetido el conteo del contexto
+        assert ev["campaign_id"] == "cmp-1" and ev["zone"] == "alexmilla.net"
+        assert ev["events_total"] == 25 and ev["raw_events"]
 
 
 def test_merge_extractions_suma_conteos_y_deduplica():

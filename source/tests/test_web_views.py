@@ -289,6 +289,23 @@ def test_campaign_detail_con_analisis_y_aislamiento(env):
     assert r.status_code == 200 and "Sin análisis IA todavía" in r.text
 
 
+def test_campaign_detail_construye_la_evidencia_una_vez(env):
+    """v0.0.0.18: una sola pasada de evidencia por render y «Contexto» alimentado de ella."""
+    env.ch.fake_campaign_support = True
+    env.ch.event_rows = [
+        event_row(_today_at(env, 7), "zone-net", ip="1.2.3.4", path="/wp-login.php", action="block"),
+        event_row(_today_at(env, 8), "zone-net", ip="5.6.7.8", path="/wp-admin.php", action="challenge"),
+    ]
+    env.login("analyst")
+    r = env.client.get(f"/campaigns/{env.campaigns['net']}")
+    assert r.status_code == 200
+    counts = [q for q, _ in env.ch.queries if q.startswith("SELECT count() FROM siem.events")]
+    assert len(counts) == 1  # antes el contexto se calculaba dos veces (contexto + evidencia)
+    assert "Evidencia de la campaña" in r.text and "Contexto de la campaña" in r.text
+    assert "1.2.3.4" in r.text  # top atacantes desde la evidencia
+    assert "/wp-login.php" in r.text
+
+
 def test_campaign_cambio_de_estado_y_permisos(env):
     cid = env.campaigns["net"]
     env.login("client")
