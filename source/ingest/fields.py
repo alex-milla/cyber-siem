@@ -169,6 +169,29 @@ def http_dimensions(
     }
 
 
+def cursor_supported(matrix: dict[str, Any], zone_id: str, domain: str | None = None) -> bool:
+    """True solo si el sondeo confirmó `rayName_gt` + orderBy por rayName."""
+    entry = _zone_entry(matrix, zone_id, domain)
+    if entry is None:
+        return False
+    caps = entry.get("capabilities") if isinstance(entry.get("capabilities"), dict) else {}
+    return str(caps.get("firewall_cursor_rayName_gt") or "") == "ok"
+
+
+def http_time_field(matrix: dict[str, Any], zone_id: str, domain: str | None = None) -> str:
+    """Dimensión temporal confirmada para httpRequestsAdaptiveGroups ('' si ninguna)."""
+    entry = _zone_entry(matrix, zone_id, domain)
+    if entry is None:
+        return ""
+    caps = entry.get("capabilities") if isinstance(entry.get("capabilities"), dict) else {}
+    time_caps = caps.get("http_time") if isinstance(caps.get("http_time"), dict) else {}
+    if str(time_caps.get("datetime") or "") == "ok":
+        return "datetime"
+    if str(time_caps.get("datetimeHour") or "") == "ok":
+        return "datetimeHour"
+    return ""
+
+
 def write_availability(data: dict[str, Any], path: Path | str | None = None) -> Path:
     """Escribe la matriz generada de forma atómica con cabecera de no editar."""
     p = Path(path) if path is not None else availability_path()

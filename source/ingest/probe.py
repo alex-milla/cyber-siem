@@ -129,6 +129,45 @@ def _call(api: Any, query: str, variables: dict[str, Any]) -> tuple[list[dict[st
     return _rows_from(data, "firewallEventsAdaptive" if "firewallEventsAdaptive" in query else "httpRequestsAdaptiveGroups"), "", ""
 
 
+def _probe_cursor_capability(
+    api: Any, *, zone_id: str, since: datetime, until: datetime, limit: int,
+) -> str:
+    """Prueba `rayName_gt` + orderBy [datetime_ASC, rayName_ASC] en firewall."""
+    query = (
+        "query($zone: string, $since: Time, $until: Time, $limit: Int, $ray: String) {\n"
+        "  viewer { zones(filter: {zoneTag: $zone}) {\n"
+        "    firewallEventsAdaptive(\n"
+        "      filter: {datetime_geq: $since, datetime_lt: $until, rayName_gt: $ray}\n"
+        "      limit: $limit orderBy: [datetime_ASC, rayName_ASC]\n"
+        "    ) {\n        datetime\n        rayName\n    }\n"
+        "  } }\n}"
+    )
+    rows, state, _msg = _call(api, query, {
+        "zone": zone_id, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 1, "ray": "",
+    })
+    return "ok" if rows is not None else (state or "error")
+
+
+def _probe_time_capability(
+    api: Any, *, zone_id: str, since: datetime, until: datetime, field: str,
+) -> str:
+    """Prueba una dimensión temporal (`datetime` / `datetimeHour`) en HTTP groups."""
+    query = (
+        "query($zone: string, $since: Time, $until: Time, $limit: Int) {\n"
+        "  viewer { zones(filter: {zoneTag: $zone}) {\n"
+        "    httpRequestsAdaptiveGroups(\n"
+        "      filter: {datetime_geq: $since, datetime_lt: $until}, limit: $limit\n"
+        "    ) {\n        count\n        " + field + "\n    }\n"
+        "  } }\n}"
+    )
+    rows, state, _msg = _call(api, query, {
+        "zone": zone_id, "since": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "until": until.strftime("%Y-%m-%dT%H:%M:%SZ"), "limit": 1,
+    })
+    return "ok" if rows is not None else (state or "error")
+
+
 def _probe_group(
     api: Any, *, zone_id: str, since: datetime, until: datetime, limit: int,
     fields: list[str], dataset: str, labels: list[str] | None = None,
@@ -217,6 +256,19 @@ def probe_zone(
         http_fields.update({k: statuses.get(k, "error") for k in group})
         http_details.update(details)
 
+    capabilities = {
+        "firewall_cursor_rayName_gt": _probe_cursor_capability(
+            api, zone_id=zone_id, since=since, until=until, limit=limit,
+        ),
+        "http_time": {
+            "datetime": _probe_time_capability(
+                api, zone_id=zone_id, since=since, until=until, field="datetime",
+            ),
+            "datetimeHour": _probe_time_capability(
+                api, zone_id=zone_id, since=since, until=until, field="datetimeHour",
+            ),
+        },
+    }
     return {
         "zone_id": zone_id,
         "domain": domain,
@@ -229,6 +281,7 @@ def probe_zone(
         "field_errors": {k: v[:300] for k, v in fw_details.items()},
         "http_requests_adaptive_groups": http_fields,
         "http_dimension_errors": {k: v[:300] for k, v in http_details.items()},
+        "capabilities": capabilities,
     }
 
 
@@ -267,4 +320,13 @@ def summary_lines(matrix: dict[str, Any]) -> list[str]:
             lines.append(f"    {field}: {state}")
         for dim, state in (zone.get("http_requests_adaptive_groups") or {}).items():
             lines.append(f"    http_agg.{dim}: {state}")
+        caps = zone.get("capabilities") if isinstance(zone.get("capabilities"), dict) else {}
+        if caps:
+            lines.append(
+                f"    capability.firewall_cursor_rayName_gt: "
+                f"{caps.get('firewall_cursor_rayName_gt', '—')}"
+            )
+            http_time = caps.get("http_time") if isinstance(caps.get("http_time"), dict) else {}
+            for field, state in http_time.items():
+                lines.append(f"    capability.http_time.{field}: {state}")
     return lines
