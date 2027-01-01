@@ -17,7 +17,7 @@ Generado el {{ generated_at }} · Ámbito: {{ scope_label }}
 {% endif %}
 ## Resumen por dominio
 
-| Dominio | Tenant | Requests | Bloqueos | IPs únicas | Eventos firewall | Campañas | Confirmadas |
+| Dominio | Tenant | Requests | Bloqueos | IPs en eventos firewall | Eventos firewall | Campañas | Confirmadas |
 |---|---|---|---|---|---|---|---|
 {% for z in zones %}| {{ z.domain }} | {{ z.tenant }} | {{ z.requests }} | {{ z.blocked }} | {{ z.unique_ips }} | {{ z.threats }} | {{ z.campaigns }} | {{ z.confirmed }} |
 {% endfor %}

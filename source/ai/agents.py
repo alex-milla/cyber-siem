@@ -900,7 +900,7 @@ def _fallback_analysis_payload(
         extraction_note = "sin indicadores estructurados del extractor"
     summary = (
         f"Informe automático de respaldo de {zone or campaign_id}: {events} eventos, "
-        f"{unique_ips} IPs únicas y {extraction_note}."
+        f"{unique_ips} IPs en eventos firewall y {extraction_note}."
     )
     lines = [
         "## Resumen",

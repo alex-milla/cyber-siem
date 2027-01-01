@@ -178,7 +178,7 @@
 
   <div class="ctx-grid">
     <div><span class="kpi-label">Eventos</span><span class="mono">{{ evidence.events|num }}</span></div>
-    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ evidence.unique_ips|num }}</span></div>
+    <div><span class="kpi-label">IPs en eventos firewall</span><span class="mono">{{ evidence.unique_ips|num }}</span></div>
     <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ evidence.ips_type }}</span></div>
     <div><span class="kpi-label">Ventana (UTC)</span><span class="mono small">{{ evidence.window }}</span></div>
   </div>
@@ -413,7 +413,7 @@
   <p class="alert alert-error small">{{ evidence_error or 'La evidencia detallada no está disponible; se muestran los agregados del contexto.' }}</p>
   <div class="ctx-grid">
     <div><span class="kpi-label">Eventos</span><span class="mono">{{ context.events|num }}</span></div>
-    <div><span class="kpi-label">IPs únicas</span><span class="mono">{{ context.unique_ips|num }}</span></div>
+    <div><span class="kpi-label">IPs en eventos firewall</span><span class="mono">{{ context.unique_ips|num }}</span></div>
     <div><span class="kpi-label">Tipo de IPs</span><span class="mono">{{ context.ips_type }}</span></div>
     <div><span class="kpi-label">Ventana (UTC)</span><span class="mono small">{{ context.window }}</span></div>
   </div>
