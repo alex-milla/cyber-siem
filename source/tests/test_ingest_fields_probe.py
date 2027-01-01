@@ -14,7 +14,9 @@ from ingest.fields import (
     FW_CANDIDATE_FIELDS,
     HTTP_CANDIDATE_DIMENSIONS,
     build_availability,
+    cursor_supported,
     http_dimensions,
+    http_time_field,
     load_availability,
     write_availability,
     zone_fields,
@@ -156,6 +158,51 @@ def test_probe_all_filtra_por_zona_y_clasifica_error_api(monkeypatch, tmp_path):
     assert [z["zone_id"] for z in filtered["zones"]] == ["z2"]
     with pytest.raises(ValueError):
         probe_all(api, zone_filter="no-existe.test")
+
+
+def test_probe_capacidades_cursor_y_dimension_temporal_con_fallback_datetimehour():
+    class CapStub(StubProbeApi):
+        def __init__(self, *, cursor_ok: bool) -> None:
+            super().__init__()
+            self.cursor_ok = cursor_ok
+
+        def _post_graphql(self, query: str, variables: dict):
+            if "rayName_gt" in query:
+                if self.cursor_ok:
+                    return {"viewer": {"zones": [{"firewallEventsAdaptive": [
+                        {"datetime": "2027-01-01T00:00:00Z", "rayName": "r1"},
+                    ]}]}}
+                raise cf_poller.CloudflareApiError("GraphQL: custom rejection no catalogado")
+            if "httpRequestsAdaptiveGroups" in query:
+                if "datetimeHour" in query:
+                    return {"viewer": {"zones": [{"httpRequestsAdaptiveGroups": [
+                        {"count": 1, "datetimeHour": "2027-01-01T00:00:00Z"},
+                    ]}]}}
+                if re.search(r"\bdatetime\b", query):
+                    raise cf_poller.CloudflareApiError("GraphQL: not authorized to use datetime")
+            return super()._post_graphql(query, variables)
+
+    now = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
+    bad = CapStub(cursor_ok=False)
+    entry = probe_zone(bad, bad.zones[0], now=now)
+    caps = entry["capabilities"]
+    assert caps["firewall_cursor_rayName_gt"] == "error"  # rechazo no catalogado -> no confirmado
+    assert caps["http_time"]["datetime"] == "denied"
+    assert caps["http_time"]["datetimeHour"] == "ok"
+    matrix = build_availability([entry])
+    assert cursor_supported(matrix, "z1") is False
+    assert http_time_field(matrix, "z1") == "datetimeHour"
+    assert "capability.firewall_cursor_rayName_gt" in "\n".join(summary_lines(matrix))
+
+    good = CapStub(cursor_ok=True)
+    entry2 = probe_zone(good, good.zones[0], now=now)
+    assert entry2["capabilities"]["firewall_cursor_rayName_gt"] == "ok"
+    matrix2 = build_availability([entry2])
+    assert cursor_supported(matrix2, "z1") is True
+    # Sin capacidades confirmadas no se asume soporte
+    sin = build_availability([{"zone_id": "z1", "domain": "uno.test"}])
+    assert cursor_supported(sin, "z1") is False
+    assert http_time_field(sin, "z1") == ""
 
 
 def test_main_probe_fields_no_crea_sqlite_ni_checkpoints(monkeypatch, tmp_path):

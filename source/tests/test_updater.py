@@ -419,6 +419,58 @@ def test_update_fallo_tras_swap_hace_rollback_automatico(app_dir, tmp_path, monk
     assert updater.read_history(u.paths)[-1]["state"] == "rolled_back"
 
 
+def test_rollback_codigo_conserva_poll_run_columnas_nuevas_y_matriz(app_dir, tmp_path):
+    from ingest.schema import ensure_clickhouse_schema
+    from tests.conftest import FakeClickHouse
+
+    paths = updater.UpdaterPaths(app_dir)
+    db = app_dir / "data" / "siem.db"
+    matrix_path = app_dir / "config" / "field_availability.yaml"
+    matrix_path.write_text("generated_at: local-pre-rollback\n")
+    # Estado v0.0.0.23 en SQLite (poll_run) y ClickHouse (columnas v2 ya aplicadas)
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS poll_run (id INTEGER PRIMARY KEY, zone_id TEXT, "
+        "domain TEXT, kind TEXT, started_at DATETIME, finished_at DATETIME, "
+        "window_from DATETIME, window_to DATETIME, events_downloaded INTEGER DEFAULT 0, "
+        "events_inserted INTEGER DEFAULT 0, events_skipped INTEGER DEFAULT 0, "
+        "truncated BOOLEAN DEFAULT 0, max_sample_interval INTEGER DEFAULT 1, "
+        "lag_minutes INTEGER DEFAULT 0, gap_detected BOOLEAN DEFAULT 0, "
+        "gap_from DATETIME, gap_to DATETIME, error TEXT, details_json TEXT DEFAULT '{}')"
+    )
+    conn.execute(
+        "INSERT INTO poll_run (zone_id, domain, kind, started_at, details_json) "
+        "VALUES ('zone-net', 'alexmilla.net', 'poll', '2027-01-01 10:00:00', '{}')"
+    )
+    conn.commit()
+    conn.close()
+    ch = FakeClickHouse()
+    ensure_clickhouse_schema(ch)
+    assert {"host", "query_redacted", "event_hash"} <= ch.columns["events"]
+    assert "challenged" in ch.columns["daily_stats"]
+
+    (app_dir / "app" / "main.py").write_text("# viejo v0.0.0.22 sin ingesta v2\n")
+    backup = updater.create_backup(paths, db, reason="pre-update", version="0.0.0.22")
+    # Simular código nuevo tras actualizar (la matriz local sigue siendo la del sondeo)
+    (app_dir / "app" / "main.py").write_text("# nuevo v0.0.0.23\n")
+    matrix_path.write_text("generated_at: local-pre-rollback\n")
+    u = make_updater(app_dir, tmp_path)
+    rc = u.run({"action": "restore", "backup_id": backup["id"], "restore_db": False})
+    assert rc == 0
+    assert (app_dir / "app" / "main.py").read_text() == "# viejo v0.0.0.22 sin ingesta v2\n"
+    # poll_run y sus filas no se tocan al restaurar solo código
+    conn = sqlite3.connect(str(db))
+    row = conn.execute("SELECT zone_id, kind FROM poll_run").fetchone()
+    conn.close()
+    assert row == ("zone-net", "poll")
+    # La matriz de campos local se preserva tras el rollback
+    assert matrix_path.read_text() == "generated_at: local-pre-rollback\n"
+    # Las columnas ClickHouse aditivas permanecen (el rollback de código no las borra)
+    assert {"host", "query_redacted", "event_hash"} <= ch.columns["events"]
+    assert "challenged" in ch.columns["daily_stats"]
+    assert not any("DROP" in c.upper() for c in ch.commands)
+
+
 def test_lock_impide_dos_operaciones_a_la_vez(app_dir, tmp_path):
     u1 = make_updater(app_dir, tmp_path)
     paths = u1.paths

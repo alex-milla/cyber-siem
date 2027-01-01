@@ -13,6 +13,7 @@ from app import migrations
 from app.db import get_engine, init_db
 from app.ingest_health import recent_alerts, zone_health
 from app.models import PollRun, PollState, Tenant, Zone
+from ingest import cf_poller
 from ingest.cf_poller import CloudflareApi, FetchResult, run_pass
 from ingest.schema import EVENTS_COLUMNS
 from tests.conftest import FakeClickHouse, make_event, parse_dt, utc
@@ -165,6 +166,88 @@ def test_backfill_solo_inserta_ausentes_y_no_mueve_checkpoint(session, cfg):
     assert session.get(PollState, "zone-net").last_ts == checkpoint
 
 
+def test_backfill_sin_checkpoint_fija_checkpoint_actual(session, cfg):
+    ev = make_event(NOW - timedelta(hours=5), ray="bf1")
+    api = _api([ev])
+    ch = FakeClickHouse()
+    assert session.get(PollState, "zone-net") is None
+    summary = run_pass(_cfg(cfg), api=api, ch=ch, session=session, now=NOW, backfill_hours=6)
+    assert summary["events_inserted"] == 1
+    assert session.get(PollState, "zone-net").last_ts == NOW
+    run = session.exec(select(PollRun).order_by(PollRun.id.desc())).first()
+    assert run.kind == "backfill" and run.truncated is False and run.error is None
+
+
+def test_backfill_truncado_no_avanza_checkpoint(session, cfg):
+    old_checkpoint = NOW - timedelta(hours=2)
+    session.add(PollState(zone_id="zone-net", last_ts=old_checkpoint))
+    session.commit()
+
+    def truncated(since, until, limit):
+        return FetchResult(rows=[make_event(since + timedelta(minutes=1), ray="bt1")], truncated=True,
+                           warnings=["presupuesto agotado"])
+
+    api = _api([])
+    api.firewall["zone-net"] = truncated
+    ch = FakeClickHouse()
+    summary = run_pass(_cfg(cfg), api=api, ch=ch, session=session, now=NOW, backfill_hours=6)
+    assert summary["zones_truncated"] == 1
+    assert session.get(PollState, "zone-net").last_ts == old_checkpoint
+    run = session.exec(select(PollRun).order_by(PollRun.id.desc())).first()
+    assert run.kind == "backfill" and run.truncated is True and run.error
+
+
+def test_backfill_fuera_de_retencion_registra_hueco_y_no_mueve_checkpoint(session, cfg):
+    old_checkpoint = NOW - timedelta(days=5)
+    session.add(PollState(zone_id="zone-net", last_ts=old_checkpoint))
+    session.commit()
+    # cfg retention=24h; se piden 48h -> hueco de ahora-48h hasta ahora-24h
+    api = _api([make_event(NOW - timedelta(hours=2), ray="bg1")])
+    ch = FakeClickHouse()
+    summary = run_pass(_cfg(cfg), api=api, ch=ch, session=session, now=NOW, backfill_hours=48)
+    assert summary["gaps"] and summary["gaps"][0]["domain"] == "alexmilla.net"
+    run = session.exec(select(PollRun).order_by(PollRun.id.desc())).first()
+    assert run.kind == "backfill" and run.gap_detected is True
+    assert run.window_from == NOW - timedelta(hours=24)
+    assert run.gap_from == NOW - timedelta(hours=48)
+    assert run.gap_to == NOW - timedelta(hours=24)
+    assert summary["events_inserted"] == 1
+    assert session.get(PollState, "zone-net").last_ts == old_checkpoint
+
+
+def test_poller_usa_capacidades_confirmadas_y_fallback_datetimehour(session, cfg):
+    from ingest.fields import build_availability
+
+    now = NOW
+    matrix = build_availability([{
+        "zone_id": "zone-net", "domain": "alexmilla.net",
+        "fields": {},
+        "capabilities": {
+            "firewall_cursor_rayName_gt": "denied",
+            "http_time": {"datetime": "denied", "datetimeHour": "ok"},
+        },
+        "http_requests_adaptive_groups": {
+            "host": "ok", "method": "ok", "status": "denied", "country": "ok", "path": "denied",
+        },
+    }])
+    api = _api([make_event(now - timedelta(minutes=3), ray="cp1")])
+    api.http_requests = {("zone-net", now.date()): 10, ("zone-net", (now - timedelta(days=1)).date()): 10}
+    time_fields: list[str] = []
+
+    def hourly(since, until, dims, time_field=None):
+        time_fields.append(str(time_field))
+        return [{"datetimeHour": "2027-01-01T10:00:00Z", "count": 3,
+                 "clientRequestHTTPHost": "www.example.test", "clientRequestHTTPMethodName": "GET",
+                 "clientCountryName": "ES"}]
+
+    api.http_hourly["zone-net"] = hourly
+    ch = FakeClickHouse()
+    summary = run_pass(_cfg(cfg), api=api, ch=ch, session=session, now=now, matrix=matrix)
+    assert summary["http_agg_failed"] is False and summary["http_agg_rows"] >= 1
+    assert api.firewall_calls[-1]["allow_cursor"] is False
+    assert time_fields and set(time_fields) == {"datetimeHour"}
+
+
 def test_salud_usal_por_defecto_y_recent_alerts_scoped(session):
     session.add(Tenant(name="t1"))
     session.commit()
@@ -183,12 +266,19 @@ def test_salud_usal_por_defecto_y_recent_alerts_scoped(session):
 # --------------------------------------------------------------------------- paginación extrema
 
 
-def _cursor_api(events: list[dict], calls: list[dict], *, support_cursor: bool = True) -> CloudflareApi:
+def _cursor_api(
+    events: list[dict], calls: list[dict], *, support_cursor: bool = True,
+    cursor_error: str | None = None, network_error: bool = False,
+) -> CloudflareApi:
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
         q = body["query"]
         vars_ = body["variables"]
         calls.append({"query": q, "vars": vars_})
+        if "rayName_gt" in q and network_error:
+            raise httpx.ConnectError("sin red")
+        if "rayName_gt" in q and cursor_error:
+            return httpx.Response(200, json={"errors": [{"message": cursor_error}]})
         since = parse_dt(vars_["since"])
         until = parse_dt(vars_["until"])
         limit = int(vars_["limit"])
@@ -214,7 +304,9 @@ def test_paginacion_extrema_mismo_segundo_cero_perdidas_y_duplicados():
     events = [make_event(base, ray=f"ray{i:02d}") for i in range(7)]
     calls: list[dict] = []
     api = _cursor_api(events, calls, support_cursor=True)
-    result = api.fetch_firewall_detailed("z1", base, base + timedelta(minutes=2), limit=3)
+    result = api.fetch_firewall_detailed(
+        "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True,
+    )
     assert result.truncated is False
     assert sorted(r["rayName"] for r in result.rows) == [f"ray{i:02d}" for i in range(7)]
     assert any("rayName_gt" in c["query"] for c in calls)
@@ -227,10 +319,49 @@ def test_paginacion_sin_cursor_compuesto_trunca_explicitamente():
     events = [make_event(base, ray=f"ray{i:02d}") for i in range(7)]
     calls: list[dict] = []
     api = _cursor_api(events, calls, support_cursor=False)
-    result = api.fetch_firewall_detailed("z1", base, base + timedelta(minutes=2), limit=3)
+    result = api.fetch_firewall_detailed(
+        "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True,
+    )
     assert result.truncated is True
     assert any("cursor compuesto" in w.lower() for w in result.warnings)
     assert len(result.rows) == 3
+
+
+def test_cursor_rechazado_generico_es_truncamiento_controlado_no_excepcion():
+    base = utc(2027, 1, 1, 10, 0, 0)
+    events = [make_event(base, ray=f"ray{i:02d}") for i in range(7)]
+    api = _cursor_api(events, [], support_cursor=True, cursor_error="backend custom rejection xyz")
+    result = api.fetch_firewall_detailed(
+        "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True,
+    )
+    assert result.truncated is True and any("no soportado" in w.lower() for w in result.warnings)
+    assert len(result.rows) == 3
+
+
+def test_cursor_error_autenticacion_y_red_no_se_tragan():
+    base = utc(2027, 1, 1, 10, 0, 0)
+    events = [make_event(base, ray=f"ray{i:02d}") for i in range(7)]
+    api_auth = _cursor_api(events, [], cursor_error="Unauthorized: invalid API key")
+    with pytest.raises(cf_poller.CloudflareApiError):
+        api_auth.fetch_firewall_detailed(
+            "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True,
+        )
+    api_net = _cursor_api(events, [], network_error=True)
+    with pytest.raises(httpx.ConnectError):
+        api_net.fetch_firewall_detailed(
+            "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True,
+        )
+
+
+def test_cursor_no_confirmado_no_se_intenta():
+    base = utc(2027, 1, 1, 10, 0, 0)
+    events = [make_event(base, ray=f"ray{i:02d}") for i in range(7)]
+    calls: list[dict] = []
+    api = _cursor_api(events, calls, support_cursor=True)
+    result = api.fetch_firewall_detailed("z1", base, base + timedelta(minutes=2), limit=3)
+    assert result.truncated is True
+    assert any("no confirmado" in w.lower() for w in result.warnings)
+    assert not any("rayName_gt" in c["query"] for c in calls)
 
 
 def test_paginacion_presupuesto_agotado_trunca_explicitamente():
@@ -239,7 +370,7 @@ def test_paginacion_presupuesto_agotado_trunca_explicitamente():
     calls: list[dict] = []
     api = _cursor_api(events, calls, support_cursor=True)
     result = api.fetch_firewall_detailed(
-        "z1", base, base + timedelta(minutes=2), limit=3, max_subwindows=1,
+        "z1", base, base + timedelta(minutes=2), limit=3, allow_cursor=True, max_subwindows=1,
     )
     assert result.truncated is True
     assert any("presupuesto" in w.lower() for w in result.warnings)

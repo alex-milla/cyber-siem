@@ -184,22 +184,28 @@ class FakeCloudflareApi:
         return list(self.zones)
 
     def fetch_firewall(self, zone_id: str, since: datetime, until: datetime, limit: int,
-                       *, fields: Any = None) -> list[dict[str, Any]]:
-        return self.fetch_firewall_detailed(zone_id, since, until, limit, fields=fields).rows
+                       *, fields: Any = None, allow_cursor: bool = False) -> list[dict[str, Any]]:
+        return self.fetch_firewall_detailed(
+            zone_id, since, until, limit, fields=fields, allow_cursor=allow_cursor,
+        ).rows
 
     def fetch_firewall_detailed(self, zone_id: str, since: datetime, until: datetime, limit: int,
-                                *, fields: Any = None) -> Any:
+                                *, fields: Any = None, allow_cursor: bool = False) -> Any:
         from ingest.cf_poller import FetchResult
 
         self.firewall_calls.append({
             "zone_id": zone_id, "since": since, "until": until, "limit": limit, "fields": fields,
+            "allow_cursor": allow_cursor,
         })
         value = self.firewall.get(zone_id, [])
         if callable(value):
             try:
                 out = value(since, until, limit, fields=fields)
             except TypeError:
-                out = value(since, until, limit)
+                try:
+                    out = value(since, until, limit)
+                except TypeError:
+                    out = value(since, until)
             if isinstance(out, FetchResult):
                 return out
             if isinstance(out, dict):
@@ -224,11 +230,29 @@ class FakeCloudflareApi:
         return int(value)
 
     def fetch_http_hourly(self, zone_id: str, since: datetime, until: datetime, *,
-                          dims: Any = None, limit: int = 10000) -> list[dict[str, Any]]:
+                          dims: Any = None, limit: int = 10000,
+                          time_field: str = "datetime") -> Any:
+        from ingest.cf_poller import HttpGroupsResult
+
         value = getattr(self, "http_hourly", {}).get(zone_id, [])
         if callable(value):
-            return value(since, until, dims)
-        return list(value)
+            try:
+                out = value(since, until, dims, time_field=time_field)
+            except TypeError:
+                try:
+                    out = value(since, until, dims)
+                except TypeError:
+                    out = value(since, until)
+            if isinstance(out, HttpGroupsResult):
+                return out
+            if isinstance(out, dict):
+                return HttpGroupsResult(**out)
+            return HttpGroupsResult(rows=list(out or []))
+        if isinstance(value, HttpGroupsResult):
+            return value
+        if isinstance(value, dict):
+            return HttpGroupsResult(**value)
+        return HttpGroupsResult(rows=list(value or []))
 
 
 @pytest.fixture

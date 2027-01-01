@@ -109,3 +109,36 @@ def test_nav_y_etiqueta_ips_en_dashboard(env):
     r = env.client.get("/")
     assert "IPs en eventos firewall hoy" in r.text
     assert 'href="/admin/ingest"' in r.text
+
+
+def test_etiqueta_ips_en_eventos_firewall_en_campana_informes_y_plantillas_semanal(env):
+    from pathlib import Path
+
+    env.ch.fake_campaign_support = True
+    env.login("admin")
+    r_camp = env.client.get(f"/campaigns/{env.campaigns['net']}")
+    assert r_camp.status_code == 200
+    assert "IPs en eventos firewall" in r_camp.text and "IPs únicas" not in r_camp.text
+    r_rep = env.client.get("/reports")
+    assert r_rep.status_code == 200
+    assert "IPs en eventos firewall" in r_rep.text and "IPs únicas" not in r_rep.text
+    root = Path(__file__).resolve().parents[1]
+    weekly_html = (root / "reports" / "templates" / "weekly.html.j2").read_text(encoding="utf-8")
+    weekly_md = (root / "reports" / "templates" / "weekly.md.j2").read_text(encoding="utf-8")
+    assert "IPs en eventos firewall" in weekly_html and "IPs únicas" not in weekly_html
+    assert "IPs en eventos firewall" in weekly_md and "IPs únicas" not in weekly_md
+
+
+def test_admin_ingest_muestra_error_http_agg_en_alertas_y_salud(env):
+    now = utcnow()
+    with Session(env.engine) as s:
+        s.add(PollRun(zone_id="zone-net", domain="alexmilla.net", kind="http_agg",
+                      started_at=now - timedelta(minutes=5), finished_at=now - timedelta(minutes=5),
+                      error="2027-01-01: GraphQL: fallo de ayer", details_json='{"time_field":"datetime"}'))
+        s.commit()
+    env.login("admin")
+    r = env.client.get("/admin/ingest")
+    assert r.status_code == 200
+    assert "error http_agg" in r.text and "fallo de ayer" in r.text
+    r_dash = env.client.get("/")
+    assert "Salud de ingesta" in r_dash.text and "error http_agg" in r_dash.text
