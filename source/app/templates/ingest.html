@@ -53,6 +53,9 @@
               {% if h.last.gap_detected %}<span class="badge sev-media">hueco</span>{% endif %}
               {% if h.last.error %}<div class="muted">{{ h.last.error }}</div>{% endif %}
             {% else %}—{% endif %}
+            {% if h.last_http and (h.last_http.error or h.last_http.truncated) %}
+            <div><span class="badge sev-media">http_agg</span> <span class="small muted">{{ (h.last_http.error or 'truncado')[:180] }}</span></div>
+            {% endif %}
           </td>
         </tr>
         {% endfor %}
@@ -78,6 +81,7 @@
           <td class="small">
             {% if r.truncated %}<span class="badge sev-alta">truncado</span>{% endif %}
             {% if r.gap_detected %}<span class="badge sev-media">hueco</span>{% endif %}
+            {% if r.kind == 'http_agg' and r.error %}<span class="badge sev-media">error http_agg</span>{% endif %}
           </td>
           <td class="small mono">
             {% if r.window_from %}{{ r.window_from|dt }}{% endif %} → {% if r.window_to %}{{ r.window_to|dt }}{% endif %}

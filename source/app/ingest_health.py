@@ -25,14 +25,18 @@ def recent_alerts(
     hours: int = 24,
     limit: int = 50,
 ) -> list[PollRun]:
-    """Pasadas con hueco o truncamiento en las últimas `hours` horas."""
+    """Pasadas con hueco, truncamiento o fallo del agregado HTTP en las últimas horas."""
     now = ensure_utc(now)
     since = now - timedelta(hours=int(hours))
     wanted = _zone_ids(zone_ids)
     rows = session.exec(
         select(PollRun)
         .where(PollRun.started_at >= since)
-        .where((PollRun.gap_detected == True) | (PollRun.truncated == True))  # noqa: E712
+        .where(
+            (PollRun.gap_detected == True)  # noqa: E712
+            | (PollRun.truncated == True)  # noqa: E712
+            | ((PollRun.kind == "http_agg") & (PollRun.error != None))  # noqa: E711
+        )
         .order_by(PollRun.started_at.desc())
         .limit(int(limit))
     ).all()
@@ -57,7 +61,12 @@ def zone_health(
     runs = session.exec(select(PollRun).order_by(PollRun.started_at.desc()).limit(2000)).all()
     latest_by_zone: dict[str, PollRun] = {}
     good_by_zone: dict[str, PollRun] = {}
+    latest_http_by_zone: dict[str, PollRun] = {}
     for run in runs:
+        if run.kind == "http_agg":
+            if run.zone_id not in latest_http_by_zone:
+                latest_http_by_zone[run.zone_id] = run
+            continue
         if run.zone_id not in latest_by_zone:
             latest_by_zone[run.zone_id] = run
         if (
@@ -89,6 +98,7 @@ def zone_health(
             "active": bool(zone.active),
             "last": last,
             "last_good": good,
+            "last_http": latest_http_by_zone.get(zone.cf_zone_id),
             "age_minutes": age_minutes,
             "stale": stale,
             "warnings": details.get("warnings") if isinstance(details, dict) else [],

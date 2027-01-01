@@ -11,8 +11,8 @@
 
 {% if ingest_alerts %}
 <div class="alert alert-error">
-  <strong>Salud de ingesta:</strong> {{ ingest_alerts|length }} incidencia(s) de hueco o truncamiento en las últimas 24 h.
-  {% for a in ingest_alerts[:3] %}<div class="small">{{ a.domain }} · {{ a.started_at|dt }} · {% if a.truncated %}truncado{% endif %}{% if a.gap_detected %} hueco{% endif %}</div>{% endfor %}
+  <strong>Salud de ingesta:</strong> {{ ingest_alerts|length }} incidencia(s) de hueco, truncamiento o agregado HTTP en las últimas 24 h.
+  {% for a in ingest_alerts[:3] %}<div class="small">{{ a.domain }} · {{ a.started_at|dt }} · {% if a.truncated %}truncado{% endif %}{% if a.gap_detected %} hueco{% endif %}{% if a.kind == 'http_agg' and a.error %} error http_agg{% endif %}</div>{% endfor %}
   {% if user.role == 'admin' %}<div class="small"><a href="/admin/ingest">Ver Admin → Ingesta</a></div>{% endif %}
 </div>
 {% endif %}

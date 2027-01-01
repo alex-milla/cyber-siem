@@ -41,7 +41,9 @@ from ingest import derive
 from ingest.fields import (
     FW_BASE_FIELDS,
     HTTP_CANDIDATE_DIMENSIONS,
+    cursor_supported,
     http_dimensions,
+    http_time_field,
     load_availability,
     write_availability,
     zone_fields,
@@ -174,12 +176,34 @@ class FetchResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass
+class HttpGroupsResult:
+    """Resultado de grupos HTTP (con truncamiento visible si no se pudo agotar)."""
+
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    truncated: bool = False
+    warnings: list[str] = field(default_factory=list)
+
+
 class _PaginationBudgetExceeded(Exception):
     pass
 
 
 class _CursorUnsupported(Exception):
     pass
+
+
+_AUTH_ERROR_TOKENS = (
+    "unauthorized", "not authenticated", "authentication", "invalid api key",
+    "http 401", "http 403", "forbidden", "invalid token", "token invalid",
+    "token expired", "api key inválida", "api key invalida",
+)
+
+
+def _cursor_error_is_auth(exc: BaseException) -> bool:
+    """True si el fallo del cursor es de autenticación (no debe tratarse como no soportado)."""
+    low = str(exc).lower()
+    return any(tok in low for tok in _AUTH_ERROR_TOKENS)
 
 
 def _parse_dt(value: str) -> datetime:
@@ -427,9 +451,14 @@ class CloudflareApi:
         limit: int,
         *,
         fields: tuple[str, ...] | list[str] | None = None,
+        allow_cursor: bool = False,
         max_subwindows: int = DEFAULT_PAGINATION_BUDGET,
     ) -> FetchResult:
-        """Descarga ``[since, until)`` sin pérdidas o marca truncamiento explícito."""
+        """Descarga ``[since, until)`` sin pérdidas o marca truncamiento explícito.
+
+        El cursor compuesto por rayName solo se intenta si `allow_cursor=True`
+        (capacidad confirmada por `--probe-fields`).
+        """
         fields = tuple(fields or FW_QUERY_FIELDS)
         query = build_fw_query(fields)
         cursor_query = build_fw_cursor_query(fields)
@@ -474,6 +503,12 @@ class CloudflareApi:
             payload = list(first_payload)
             last = payload[-1] if payload else {}
             last_ray = str(last.get("rayName") or "") if isinstance(last, dict) else ""
+            if not allow_cursor:
+                state["truncated"] = True
+                result.warnings.append(
+                    "Cursor compuesto no confirmado por el sondeo; truncamiento explícito en 1 s"
+                )
+                return
             if not last_ray or any(not str(r.get("rayName") or "") for r in payload):
                 state["truncated"] = True
                 result.warnings.append(
@@ -486,14 +521,15 @@ class CloudflareApi:
                 except _PaginationBudgetExceeded:
                     raise
                 except CloudflareApiError as exc:
-                    low = str(exc).lower()
-                    if any(tok in low for tok in ("unknown", "cannot query", "does not exist", "not supported", "invalid")):
-                        state["truncated"] = True
-                        result.warnings.append(
-                            "La API no admite cursor compuesto (datetime, rayName); truncamiento explícito en 1 s"
-                        )
-                        return
-                    raise
+                    # Cualquier error de API que no sea de autenticación se trata como
+                    # cursor no soportado (los de red no son CloudflareApiError y suben).
+                    if _cursor_error_is_auth(exc):
+                        raise
+                    state["truncated"] = True
+                    result.warnings.append(
+                        "Cursor compuesto no soportado por la API; truncamiento explícito en 1 s"
+                    )
+                    return
                 if not page:
                     break
                 prev_keys = {_event_key(r) for r in payload}
@@ -553,10 +589,12 @@ class CloudflareApi:
 
     def fetch_firewall(
         self, zone_id: str, since: datetime, until: datetime, limit: int,
-        *, fields: tuple[str, ...] | list[str] | None = None,
+        *, fields: tuple[str, ...] | list[str] | None = None, allow_cursor: bool = False,
     ) -> list[dict[str, Any]]:
         """Compatibilidad: devuelve solo las filas (usa `fetch_firewall_detailed`)."""
-        return self.fetch_firewall_detailed(zone_id, since, until, limit, fields=fields).rows
+        return self.fetch_firewall_detailed(
+            zone_id, since, until, limit, fields=fields, allow_cursor=allow_cursor,
+        ).rows
 
     def fetch_http_requests(self, zone_id: str, day_start: datetime, day_end: datetime) -> int:
         """Peticiones HTTP totales de la zona en [day_start, day_end) según httpRequestsAdaptiveGroups."""
@@ -578,13 +616,22 @@ class CloudflareApi:
         *,
         dims: dict[str, bool] | None = None,
         limit: int = 10000,
-    ) -> list[dict[str, Any]]:
-        """Grupos HTTP por hora con las dimensiones disponibles (vacío si no hay)."""
+        time_field: str = "datetime",
+        max_subwindows: int = DEFAULT_PAGINATION_BUDGET,
+    ) -> HttpGroupsResult:
+        """Agrupa HTTP por hora sin cortar en silencio.
+
+        Si una página llega llena divide la ventana por mitades hasta agotar los
+        grupos; en ventanas de 1 s llenas (o si se agota el presupuesto) devuelve
+        `truncated=True` con aviso, nunca una lista parcial sin señalizar.
+        """
         dims = dims or {}
         usable = [k for k in ("host", "method", "status", "country") if dims.get(k)]
+        result = HttpGroupsResult()
         if not usable:
-            return []
-        selection = ["datetime", "count"] + [HTTP_CANDIDATE_DIMENSIONS[k] for k in usable]
+            return result
+        time_field = str(time_field or "datetime")
+        selection = ["count", time_field] + [HTTP_CANDIDATE_DIMENSIONS[k] for k in usable]
         query = (
             "query($zone: string, $since: Time, $until: Time, $limit: Int) {\n"
             "  viewer { zones(filter: {zoneTag: $zone}) {\n"
@@ -594,10 +641,65 @@ class CloudflareApi:
             "    ) {\n        " + "\n        ".join(dict.fromkeys(selection)) + "\n    }\n"
             "  } }\n}\n"
         )
-        data = self._post_graphql(query, {
-            "zone": zone_id, "since": iso_z(since), "until": iso_z(until), "limit": int(limit),
-        })
-        return self._zone_rows(data, "httpRequestsAdaptiveGroups")
+        limit = max(1, int(limit))
+        start_all = ensure_utc(since)
+        end_all = ensure_utc(until)
+        requests_made = 0
+        state = {"truncated": False}
+
+        def fetch_page(start: datetime, end: datetime) -> list[dict[str, Any]]:
+            nonlocal requests_made
+            if requests_made >= max_subwindows:
+                raise _PaginationBudgetExceeded()
+            requests_made += 1
+            data = self._post_graphql(query, {
+                "zone": zone_id, "since": iso_z(start), "until": iso_z(end), "limit": limit,
+            })
+            return self._zone_rows(data, "httpRequestsAdaptiveGroups")
+
+        def visit(start: datetime, end: datetime, depth: int = 0) -> None:
+            if start >= end:
+                return
+            try:
+                payload = fetch_page(start, end)
+            except _PaginationBudgetExceeded:
+                state["truncated"] = True
+                result.warnings.append(
+                    f"Presupuesto de subventanas HTTP agotado ({max_subwindows}); truncamiento explícito"
+                )
+                return
+            if len(payload) < limit:
+                result.rows.extend(payload)
+                return
+            width = end - start
+            if width > timedelta(seconds=1):
+                # La página llena no se acumula: los hijos cubren toda la ventana y
+                # sus grupos son los únicos que se suman (evita duplicar conteos).
+                half = max(1, int(width.total_seconds() // 2))
+                mid = start + timedelta(seconds=half)
+                if mid <= start or mid >= end:
+                    mid = start + timedelta(seconds=1)
+                if mid < end:
+                    visit(start, mid, depth + 1)
+                    visit(mid, end, depth + 1)
+                else:
+                    result.rows.extend(payload)
+                    state["truncated"] = True
+                    result.warnings.append(
+                        "Ventana HTTP de 1 s llena sin cursor disponible; truncamiento explícito"
+                    )
+                return
+            # 1 s lleno: se conserva la página parcial y se marca truncamiento visible.
+            result.rows.extend(payload)
+            state["truncated"] = True
+            result.warnings.append(
+                "Ventana HTTP de 1 s llena sin cursor disponible; truncamiento explícito"
+            )
+
+        if start_all < end_all:
+            visit(start_all, end_all)
+        result.truncated = bool(state["truncated"])
+        return result
 
 
 def _errors_text(body: Any) -> str:
@@ -831,12 +933,19 @@ def poll_zones(
             if matrix_warnings:
                 details["matrix_warnings"] = matrix_warnings[:5]
 
+            allow_cursor = cursor_supported(matrix, zone_id, domain)
+            details["cursor_rayName_gt"] = bool(allow_cursor)
             fetch = getattr(api, "fetch_firewall_detailed", None)
             if callable(fetch):
                 try:
-                    result = fetch(zone_id, since, now, limit, fields=fields)
+                    result = fetch(
+                        zone_id, since, now, limit, fields=fields, allow_cursor=allow_cursor,
+                    )
                 except TypeError:
-                    result = fetch(zone_id, since, now, limit)
+                    try:
+                        result = fetch(zone_id, since, now, limit, fields=fields)
+                    except TypeError:
+                        result = fetch(zone_id, since, now, limit)
             else:
                 rows = api.fetch_firewall(zone_id, since, now, limit)
                 result = FetchResult(rows=list(rows or []))
@@ -1016,6 +1125,38 @@ def refresh_daily_stats(
     return len(out)
 
 
+def _record_http_agg_run(
+    session: Any,
+    *,
+    zone_id: str,
+    domain: str,
+    now: datetime,
+    downloaded: int,
+    inserted: int,
+    truncated: bool,
+    errors: list[str],
+    details: dict[str, Any],
+) -> None:
+    """Registra la salud del refresco HTTP por zona (sin tumbar la pasada)."""
+    if session is None:
+        return
+    try:
+        _record_poll_run(
+            session, zone_id=zone_id, domain=domain, kind="http_agg",
+            started_at=now, finished_at=now,
+            window_from=details.get("window_from"), window_to=details.get("window_to"),
+            downloaded=downloaded, inserted=inserted, skipped=0,
+            truncated=truncated, max_sample_interval=1, lag_minutes=0,
+            error="; ".join(errors)[:1000] if errors else None,
+            details=details,
+        )
+    except Exception:  # noqa: BLE001 - la salud nunca tumba la pasada
+        try:
+            session.rollback()
+        except Exception:
+            pass
+
+
 def refresh_http_agg(
     cfg: dict[str, Any],
     *,
@@ -1025,8 +1166,14 @@ def refresh_http_agg(
     now: datetime,
     matrix: dict[str, Any],
     log: logging.Logger = logger,
-) -> int:
-    """Agregados HTTP horarios si la matriz confirma dimensiones útiles."""
+    session: Any | None = None,
+    time_field_by_zone: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Agregados HTTP horarios; devuelve filas y si falló/truncó cualquier día.
+
+    Los errores/truncamientos por día o zona se registran como `poll_run`
+    (`kind="http_agg"`) para que sean visibles en salud y Admin → Ingesta.
+    """
     cf = cfg.get("cloudflare") or {}
     days = max(1, int(cf.get("daily_stats_refresh_days", 2)))
     now = ensure_utc(now)
@@ -1034,16 +1181,58 @@ def refresh_http_agg(
     day_list = [today - timedelta(days=i) for i in range(days)]
     updated_at = now.replace(microsecond=0)
     total_rows = 0
+    failed = False
+    time_field_by_zone = time_field_by_zone or {}
     for z in zones:
         zone_id = str(z["zone_id"])
         tenant_id = int(z["tenant_id"])
-        dims = http_dimensions(matrix, zone_id, str(z.get("domain") or ""))
+        domain = str(z.get("domain") or "")
+        dims = http_dimensions(matrix, zone_id, domain)
         if not any(dims.values()):
             continue
-        if not ensure_http_agg_schema(ch, dims):
+        if time_field_by_zone is None:
+            time_field = "datetime"
+        else:
+            time_field = str(time_field_by_zone.get(zone_id) or "")
+        zone_errors: list[str] = []
+        zone_truncated = False
+        zone_downloaded = 0
+        zone_inserted = 0
+        window_from = datetime.combine(min(day_list), dtime.min, tzinfo=timezone.utc)
+        window_to = now
+        if not time_field:
+            failed = True
+            zone_errors.append("Sin dimensión temporal HTTP confirmada por el sondeo")
+            log.warning("[poller] %s: http_agg_hourly omitido: sin dimensión temporal confirmada", domain)
+            _record_http_agg_run(
+                session, zone_id=zone_id, domain=domain, now=now,
+                downloaded=0, inserted=0, truncated=False, errors=zone_errors,
+                details={"time_field": "", "window_from": window_from, "window_to": window_to},
+            )
+            continue
+        try:
+            if not ensure_http_agg_schema(ch, dims):
+                continue
+        except Exception as exc:  # noqa: BLE001
+            failed = True
+            msg = f"no se pudo crear siem.http_agg_hourly: {type(exc).__name__}: {exc}"
+            zone_errors.append(msg)
+            log.error("[poller] %s: %s", domain, msg)
+            _record_http_agg_run(
+                session, zone_id=zone_id, domain=domain, now=now,
+                downloaded=0, inserted=0, truncated=False, errors=zone_errors,
+                details={"time_field": time_field, "window_from": window_from, "window_to": window_to},
+            )
             continue
         fetch_hourly = getattr(api, "fetch_http_hourly", None)
         if not callable(fetch_hourly):
+            failed = True
+            zone_errors.append("el cliente de API no implementa fetch_http_hourly")
+            _record_http_agg_run(
+                session, zone_id=zone_id, domain=domain, now=now,
+                downloaded=0, inserted=0, truncated=False, errors=zone_errors,
+                details={"time_field": time_field, "window_from": window_from, "window_to": window_to},
+            )
             continue
         buckets: dict[tuple, int] = {}
         for day in day_list:
@@ -1054,14 +1243,35 @@ def refresh_http_agg(
             if day_end <= day_start:
                 continue
             try:
-                rows = fetch_hourly(zone_id, day_start, day_end, dims=dims)
+                result = fetch_hourly(zone_id, day_start, day_end, dims=dims, time_field=time_field)
+            except TypeError:
+                # Compatibilidad con clientes/fakes antiguos sin time_field.
+                result = fetch_hourly(zone_id, day_start, day_end, dims=dims)
             except Exception as exc:  # noqa: BLE001
-                log.warning("[poller] %s: http_agg_hourly falló para %s: %s", z.get("domain"), day, exc)
+                failed = True
+                msg = f"{day.isoformat()}: {type(exc).__name__}: {exc}"
+                zone_errors.append(msg[:400])
+                log.warning("[poller] %s: http_agg_hourly falló para %s: %s", domain, day, exc)
                 continue
-            for row in rows or []:
+            if isinstance(result, dict):
+                result = HttpGroupsResult(**result)
+            elif not isinstance(result, HttpGroupsResult):
+                result = HttpGroupsResult(rows=list(result or []))
+            if result.truncated:
+                failed = True
+                zone_truncated = True
+                text = "; ".join(str(w) for w in (result.warnings or [])) or "grupos HTTP truncados"
+                zone_errors.append(f"{day.isoformat()}: {text}"[:400])
+                log.warning("[poller] %s: http_agg_hourly truncado para %s: %s", domain, day, text)
+            rows = list(result.rows or [])
+            zone_downloaded += len(rows)
+            for row in rows:
                 if not isinstance(row, dict):
                     continue
-                raw_dt = row.get("datetime") or row.get("datetimeHour") or day_start
+                raw_dt = (
+                    row.get(time_field) or row.get("datetime") or row.get("datetimeHour")
+                    or day_start
+                )
                 try:
                     hour_dt = _parse_dt(str(raw_dt)) if not isinstance(raw_dt, datetime) else ensure_utc(raw_dt)
                 except Exception:  # noqa: BLE001
@@ -1078,10 +1288,28 @@ def refresh_http_agg(
             (hour, tid, zid, host, method, status, country, count, updated_at)
             for (hour, tid, zid, host, method, status, country), count in buckets.items()
         ]
-        if out:
-            ch.insert(HTTP_AGG_TABLE, out, column_names=HTTP_AGG_COLUMNS)
-            total_rows += len(out)
-    return total_rows
+        try:
+            if out:
+                ch.insert(HTTP_AGG_TABLE, out, column_names=HTTP_AGG_COLUMNS)
+                zone_inserted = len(out)
+                total_rows += len(out)
+        except Exception as exc:  # noqa: BLE001
+            failed = True
+            msg = f"{type(exc).__name__}: {exc}"
+            zone_errors.append(msg[:400])
+            log.error("[poller] %s: insert de http_agg_hourly falló: %s", domain, exc)
+        _record_http_agg_run(
+            session, zone_id=zone_id, domain=domain, now=now,
+            downloaded=zone_downloaded, inserted=zone_inserted,
+            truncated=zone_truncated, errors=zone_errors,
+            details={
+                "time_field": time_field,
+                "window_from": window_from,
+                "window_to": window_to,
+                "errors": zone_errors[:10],
+            },
+        )
+    return {"rows": total_rows, "failed": failed}
 
 
 def run_pass(
@@ -1115,10 +1343,16 @@ def run_pass(
         summary["stats_rows"] = 0
         summary["stats_failed"] = True
     try:
-        summary["http_agg_rows"] = refresh_http_agg(
+        time_fields = {
+            z["zone_id"]: http_time_field(matrix, z["zone_id"], str(z.get("domain") or ""))
+            for z in summary["zones"]
+        }
+        agg = refresh_http_agg(
             cfg, api=api, ch=ch, zones=summary["zones"], now=now, matrix=matrix, log=log,
+            session=session, time_field_by_zone=time_fields,
         )
-        summary["http_agg_failed"] = False
+        summary["http_agg_rows"] = int(agg.get("rows", 0))
+        summary["http_agg_failed"] = bool(agg.get("failed"))
     except Exception as exc:
         log.error("[poller] error al refrescar http_agg_hourly: %s", exc)
         summary["http_agg_rows"] = 0
@@ -1143,7 +1377,10 @@ def _dry_run(cfg: dict[str, Any], token: str, now: datetime, log: logging.Logger
             total = 0
             for z in zones:
                 fields, _ = _fields_for_zone(matrix, str(z["id"]), str(z.get("name") or ""))
-                result = api.fetch_firewall_detailed(str(z["id"]), since, now, limit, fields=fields)
+                result = api.fetch_firewall_detailed(
+                    str(z["id"]), since, now, limit, fields=fields,
+                    allow_cursor=cursor_supported(matrix, str(z["id"]), str(z.get("name") or "")),
+                )
                 total += len(result.rows)
                 print(f"[dry-run] {z['name']}: {len(result.rows)} eventos"
                       + (" (truncado)" if result.truncated else ""))
