@@ -33,8 +33,13 @@ SEVERITY_RANK = {name: idx for idx, name in enumerate(SEVERITIES)}
 
 ALLOWED_GROUP_COLUMNS = {
     "client_ip", "zone_id", "asn", "country", "path", "user_agent", "action", "rule_id", "method",
+    "host", "status", "source", "path_template", "path_category", "query_keys",
+    "ua_family", "ua_tool", "ip_prefix",
 }
-LIST_WHERE_KEYS = {"path_in", "action_in", "country_in", "method_in"}
+LIST_WHERE_KEYS = {
+    "path_in", "action_in", "country_in", "method_in",
+    "path_category_in", "query_key_in",
+}
 REGEX_WHERE_KEYS = {"path_regex", "ua_regex"}
 ALLOWED_WHERE_KEYS = LIST_WHERE_KEYS | REGEX_WHERE_KEYS
 
@@ -274,6 +279,12 @@ def where_clauses(
     if "method_in" in where:
         clauses.append(f"method IN {{{prefix}_methods:Array(String)}}")
         params[f"{prefix}_methods"] = list(where["method_in"])
+    if "path_category_in" in where:
+        clauses.append(f"path_category IN {{{prefix}_categories:Array(String)}}")
+        params[f"{prefix}_categories"] = list(where["path_category_in"])
+    if "query_key_in" in where:
+        clauses.append(f"hasAny(query_keys, {{{prefix}_query_keys:Array(String)}})")
+        params[f"{prefix}_query_keys"] = list(where["query_key_in"])
     wl = whitelist or {}
     if wl.get("ips"):
         clauses.append("client_ip NOT IN {wl_ips:Array(String)}")

@@ -69,6 +69,7 @@ def event_row(
     return (
         dt, zone_id, ip, asn, asn_name, country, "", path, 0, action,
         "9ce4e284ff2a486aaa37d642bff5a079", user_agent,
+        "", "", "", "", 0, "", "", "", "", "",
     )
 
 
@@ -233,7 +234,7 @@ class WebFakeClickHouse:
             m = re.search(r"LIMIT (\d+) OFFSET (\d+)", flat)
             assert m, flat
             limit, offset = int(m.group(1)), int(m.group(2))
-            return FakeResult([tuple(r[:12]) for r in rows[offset:offset + limit]])
+            return FakeResult([tuple(r) for r in rows[offset:offset + limit]])
         raise AssertionError(f"consulta inesperada en WebFakeClickHouse: {flat}")
 
     def _filter_events(self, params: dict[str, Any]) -> list[tuple]:

@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% block title %}Ingesta{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Ingesta</h1>
+    <p class="muted">Salud de la ingesta Cloudflare por zona · datos de {{ now|dt }} UTC · aviso si una zona activa lleva más de 3 h sin pasada correcta.</p>
+  </div>
+  <a class="btn" href="/admin/ingest">Actualizar</a>
+</div>
+
+{% if matrix_warnings %}
+<div class="alert alert-error small">
+  {% for w in matrix_warnings %}<div>{{ w }}</div>{% endfor %}
+</div>
+{% endif %}
+
+<section class="card">
+  <h2>Última pasada por zona</h2>
+  {% if health %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr>
+          <th>Dominio</th><th>Estado</th><th>Última pasada</th><th>Última correcta</th>
+          <th>Retraso</th><th>Descargados</th><th>Insertados</th><th>Omitidos</th>
+          <th>Muestreo</th><th>Incidencia</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for h in health %}
+        <tr>
+          <td><strong>{{ h.domain }}</strong><div class="small muted mono">{{ h.zone_id }}</div></td>
+          <td>
+            {% if not h.active %}<span class="badge">inactiva</span>
+            {% elif h.stale %}<span class="badge sev-alta">retrasada</span>
+            {% else %}<span class="badge sev-baja">al día</span>{% endif %}
+          </td>
+          <td class="nowrap small">
+            {% if h.last %}{{ h.last.started_at|dt }}<div class="muted">{{ h.last.kind }}</div>{% else %}<span class="muted">sin pasada</span>{% endif %}
+          </td>
+          <td class="nowrap small">{% if h.last_good %}{{ h.last_good.finished_at|dt }}{% else %}<span class="muted">—</span>{% endif %}</td>
+          <td class="nowrap small">
+            {% if h.age_minutes is not none %}{{ h.age_minutes }} min{% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td class="mono">{{ h.last.events_downloaded if h.last else '—' }}</td>
+          <td class="mono">{{ h.last.events_inserted if h.last else '—' }}</td>
+          <td class="mono">{{ h.last.events_skipped if h.last else '—' }}</td>
+          <td class="mono small">{{ h.last.max_sample_interval if h.last else '—' }}</td>
+          <td class="small">
+            {% if h.last %}
+              {% if h.last.truncated %}<span class="badge sev-alta">truncada</span>{% endif %}
+              {% if h.last.gap_detected %}<span class="badge sev-media">hueco</span>{% endif %}
+              {% if h.last.error %}<div class="muted">{{ h.last.error }}</div>{% endif %}
+            {% else %}—{% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">No hay zonas registradas todavía.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Huecos y truncamientos (últimas 24 h)</h2>
+  {% if alerts %}
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>Fecha</th><th>Dominio</th><th>Tipo</th><th>Ventana</th><th>Detalle</th></tr></thead>
+      <tbody>
+        {% for r in alerts %}
+        <tr>
+          <td class="nowrap small">{{ r.started_at|dt }}</td>
+          <td>{{ r.domain }}</td>
+          <td class="small">
+            {% if r.truncated %}<span class="badge sev-alta">truncado</span>{% endif %}
+            {% if r.gap_detected %}<span class="badge sev-media">hueco</span>{% endif %}
+          </td>
+          <td class="small mono">
+            {% if r.window_from %}{{ r.window_from|dt }}{% endif %} → {% if r.window_to %}{{ r.window_to|dt }}{% endif %}
+            {% if r.gap_detected and r.gap_from %}<div>hueco: {{ r.gap_from|dt }} → {{ r.gap_to|dt }}</div>{% endif %}
+          </td>
+          <td class="small">{{ r.error or '—' }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">Sin huecos ni truncamientos registrados en las últimas 24 horas.</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>Matriz de campos por zona</h2>
+  <p class="muted small">Generada por <code>python -m ingest.cf_poller --probe-fields</code>{% if matrix_generated_at %} · {{ matrix_generated_at }}{% endif %}. Solo se muestran estados, nunca valores de eventos.</p>
+  {% if matrix_rows %}
+    {% for m in matrix_rows %}
+    <details class="evidence-details">
+      <summary><strong>{{ m.domain }}</strong> · <span class="mono small">{{ m.zone_id }}</span></summary>
+      {% if m.fields or m.http %}
+      <div class="table-wrap">
+        <table class="data">
+          <thead><tr><th>Dataset</th><th>Campo / dimensión</th><th>Estado</th></tr></thead>
+          <tbody>
+            {% for field, state in m.fields.items() %}
+            <tr><td class="small muted">firewallEventsAdaptive</td><td class="mono small">{{ field }}</td><td><span class="badge">{{ state }}</span>{% if m.field_errors.get(field) %} <span class="small muted">{{ m.field_errors.get(field) }}</span>{% endif %}</td></tr>
+            {% endfor %}
+            {% for dim, state in m.http.items() %}
+            <tr><td class="small muted">httpRequestsAdaptiveGroups</td><td class="mono small">{{ dim }}</td><td><span class="badge">{{ state }}</span></td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% else %}
+      <p class="muted small">Sin entrada de matriz para esta zona; se usa la lista mínima de campos.</p>
+      {% endif %}
+    </details>
+    {% endfor %}
+  {% else %}
+  <p class="muted">Sin matriz generada todavía. Ejecuta el sondeo en el LXC; no se activan campos nuevos sin ella.</p>
+  {% endif %}
+</section>
+{% endblock %}

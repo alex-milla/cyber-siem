@@ -670,8 +670,13 @@ def swap_code(src: Path, base_dir: Path) -> None:
             continue
         if item.is_dir():
             if name == "config":
-                # No pisar la configuración del usuario: config.yaml, ai.yaml y reglas existentes
-                _copy_tree_merge(item, base_dir / name, preserve={"config.yaml", "ai.yaml"}, preserve_dirs={"rules"})
+                # No pisar la configuración del usuario: config.yaml, ai.yaml, la matriz
+                # de campos generada por el sondeo y las reglas existentes
+                _copy_tree_merge(
+                    item, base_dir / name,
+                    preserve={"config.yaml", "ai.yaml", "field_availability.yaml"},
+                    preserve_dirs={"rules"},
+                )
             else:
                 _copy_tree_merge(item, base_dir / name)
         elif item.is_file():

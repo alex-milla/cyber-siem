@@ -32,14 +32,16 @@
 
 - id: wp-user-enumeration
   name: "Enumeración de usuarios de WordPress"
-  description: "Muchas peticiones a la API de usuarios o ?author= desde una misma IP"
+  description: "Muchas peticiones a la API de usuarios o ?author= desde una misma IP (path_category v2 + query_keys)"
   enabled: true
   severity: media
   tags: [wordpress, recon]
   detection:
     stream: firewall
+    # v2: la categoría wp-enumeration cubre /wp-json/wp/v2/users, /wp-json/wp/v2/comments
+    # y cualquier path con la clave de query `author` (?author=N), sin meter la query en `path`.
     where:
-      path_regex: "(?i)(/wp-json/wp/v2/users|\\?author=\\d+|/wp-json/wp/v2/comments)"
+      path_category_in: ["wp-enumeration"]
     group_by: [client_ip, zone_id]
     window_minutes: 10
     min_events: 25

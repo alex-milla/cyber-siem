@@ -38,8 +38,13 @@ def test_normalize_mapea_todos_los_campos():
         "userAgent": "Mozilla/5.0",
     }
     row = normalize(ev, tenant_id=7, zone_id="zone-1")
-    assert len(row) == len(EVENTS_COLUMNS) == 15
+    assert len(row) == len(EVENTS_COLUMNS)
     d = dict(zip(EVENTS_COLUMNS, row))
+    assert d["source"] == "firewallManaged"
+    assert d["host"] == "" and d["query_redacted"] == "" and d["query_hash"] == ""
+    assert d["path_category"] == "backup" and d["path_template"] == "/wp-config.php.bak"
+    assert d["ua_family"] == "browser" and d["ip_prefix"] == "93.123.109.0/24"
+    assert len(d["event_hash"]) == 40 and d["event_hash"] != ""
     assert d["tenant_id"] == 7
     assert d["zone_id"] == "zone-1"
     assert d["datetime"] == utc(2026, 12, 25, 0, 7, 26)
@@ -201,22 +206,25 @@ def test_fetch_firewall_pagina_sin_duplicar_en_el_borde():
     events = [make_event(base + timedelta(seconds=i), ray=f"ray{i}") for i in range(5)]
     calls: list = []
     api = _graphql_events_api(events, calls=calls)
-    rows = api.fetch_firewall("z1", base, base + timedelta(hours=1), limit=2)
-    assert [r["rayName"] for r in rows] == ["ray0", "ray1", "ray2", "ray3", "ray4"]
-    # 5 eventos con limit 2 -> páginas hasta que una devuelve menos de 2
-    assert len(calls) == 5
+    result = api.fetch_firewall_detailed("z1", base, base + timedelta(hours=1), limit=2)
+    rows = result.rows
+    assert sorted(r["rayName"] for r in rows) == ["ray0", "ray1", "ray2", "ray3", "ray4"]
+    assert result.truncated is False
+    assert len(calls) > 1
     assert all(c["since"].endswith("Z") and c["until"].endswith("Z") for c in calls)
 
 
 def test_fetch_firewall_corta_si_no_avanza_el_cursor():
     base = utc(2026, 12, 27, 10, 0, 0)
-    # >limit eventos en el mismo segundo: no debe entrar en bucle infinito
+    # >limit eventos en el mismo segundo sin soporte real de cursor compuesto:
+    # se marca truncamiento explícito y no se entra en bucle.
     events = [make_event(base, ray=f"ray{i}") for i in range(5)]
     calls: list = []
     api = _graphql_events_api(events, calls=calls)
-    rows = api.fetch_firewall("z1", base, base + timedelta(hours=1), limit=2)
-    assert len(rows) == 2
-    assert len(calls) == 1
+    result = api.fetch_firewall_detailed("z1", base, base + timedelta(hours=1), limit=2)
+    assert len(result.rows) == 2
+    assert result.truncated is True and result.warnings
+    assert len(calls) >= 2
 
 
 def test_fetch_firewall_fuera_de_ventana_no_devuelve_nada():
@@ -285,7 +293,8 @@ def test_apply_retention_rechaza_valor_invalido():
 
 def test_columnas_daily_stats():
     assert DAILY_STATS_COLUMNS == [
-        "day", "tenant_id", "zone_id", "requests", "blocked", "unique_ips", "threats", "updated_at",
+        "day", "tenant_id", "zone_id", "requests", "blocked", "unique_ips", "threats",
+        "challenged", "updated_at",
     ]
 
 

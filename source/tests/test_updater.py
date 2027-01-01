@@ -24,7 +24,8 @@ from app import version as version_mod
 
 def make_fake_app(root: Path, version: str = "0.0.0.1", *, main_text: str | None = None,
                   config_text: str = "general:\n  retention_raw_days: 90\ntenancy:\n  default_tenant: mio\n",
-                  requirements: str = "fastapi>=0.115\n") -> Path:
+                  requirements: str = "fastapi>=0.115\n",
+                  availability_text: str | None = None) -> Path:
     (root / "app").mkdir(parents=True, exist_ok=True)
     (root / "app" / "__init__.py").write_text("")
     (root / "app" / "main.py").write_text(main_text if main_text is not None else f"# main {version}\n")
@@ -42,6 +43,8 @@ def make_fake_app(root: Path, version: str = "0.0.0.1", *, main_text: str | None
     )
     (root / "config").mkdir(exist_ok=True)
     (root / "config" / "config.yaml").write_text(config_text)
+    if availability_text is not None:
+        (root / "config" / "field_availability.yaml").write_text(availability_text)
     (root / "sql").mkdir(exist_ok=True)
     (root / "sql" / "init_clickhouse.sql").write_text("-- sql\n")
     (root / "VERSION").write_text(version + "\n")
@@ -260,9 +263,11 @@ def test_backup_crea_tar_db_manifest_y_poda(app_dir, tmp_path):
 def test_update_completa_swap_backup_validacion_y_reinicio(app_dir, tmp_path, monkeypatch):
     runner = FakeRunner()
     u = make_updater(app_dir, tmp_path, runner)
+    (app_dir / "config" / "field_availability.yaml").write_text("generated_at: local\n")
     tar = make_release_tar(tmp_path / "rel.tar.gz", "0.0.0.2",
                            main_text="# main 0.0.0.2\n",
-                           config_text="tenancy:\n  default_tenant: otro-tenant\n")
+                           config_text="tenancy:\n  default_tenant: otro-tenant\n",
+                           availability_text="generated_at: release\n")
     urls: list[str] = []
     patch_download(monkeypatch, tar, urls)
 
@@ -281,6 +286,8 @@ def test_update_completa_swap_backup_validacion_y_reinicio(app_dir, tmp_path, mo
     assert db_value(app_dir / "data" / "siem.db") == "v1"
     assert (app_dir / "venv" / "bin" / "python").exists()
     assert "mio" in (app_dir / "config" / "config.yaml").read_text()
+    # La matriz de campos generada por el sondeo tampoco se pisa en una actualización
+    assert (app_dir / "config" / "field_availability.yaml").read_text() == "generated_at: local\n"
 
     # Unidades renderizadas con la ruta real
     web_unit = (tmp_path / "systemd" / "siem-web.service").read_text()

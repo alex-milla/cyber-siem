@@ -246,3 +246,46 @@ def test_run_rules_sin_detecciones():
     t = datetime(2026, 12, 27, tzinfo=timezone.utc)
     detections, errors = engine.run_rules(ch, [rule], t - timedelta(hours=1), t)
     assert detections == [] and errors == []
+
+
+def _raw_rule_with(where: dict) -> dict:
+    raw = raw_rule()
+    raw["detection"]["where"] = where
+    return raw
+
+
+def test_regla_wp_user_enumeration_usa_path_category_y_query_keys():
+    from pathlib import Path as _Path
+    from ingest import derive
+
+    rules = {r.id: r for r in engine.load_rules(_Path(__file__).resolve().parents[1] / "config" / "rules")}
+    rule = rules["wp-user-enumeration"]
+    assert rule.where == {"path_category_in": ["wp-enumeration"]}
+    # ?author= se clasifica como wp-enumeration con path SIN query
+    path = derive.clean_path("/")
+    keys = derive.redact_query("author=12")[2]
+    assert path == "/" and derive.classify_path(derive.normalize_path(path), keys) == "wp-enumeration"
+    t = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    sql, params = engine.build_query(rule, t, t + timedelta(hours=1))
+    assert "path_category IN {r_categories:Array(String)}" in sql
+    assert params["r_categories"] == ["wp-enumeration"]
+
+    sample_rule = engine.validate_rule(_raw_rule_with({"query_key_in": ["author"]}))
+    sql2, params2 = engine.build_query(sample_rule, t, t + timedelta(hours=1))
+    assert "hasAny(query_keys, {r_query_keys:Array(String)})" in sql2
+    assert params2["r_query_keys"] == ["author"]
+
+
+def test_path_in_exacto_sigue_coincidiendo_aunque_haya_query():
+    from ingest.cf_poller import EVENTS_COLUMNS, normalize
+    from tests.conftest import make_event, utc
+
+    ev = make_event(utc(2026, 12, 27, 10), path="/wp-login.php", clientRequestQuery="token=secreto&redirect=/x")
+    row = dict(zip(EVENTS_COLUMNS, normalize(ev, 1, "zone-net")))
+    assert row["path"] == "/wp-login.php"  # SIN query: path_in exacto sigue funcionando
+    assert row["query_redacted"] == "redirect=%2Fx&token=REDACTED"
+    assert "secreto" not in row["query_redacted"]
+    t = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+    rule = engine.validate_rule(_raw_rule_with({"path_in": ["/wp-login.php"]}))
+    sql, params = engine.build_query(rule, t, t + timedelta(hours=1))
+    assert "path IN {r_paths:Array(String)}" in sql and params["r_paths"] == ["/wp-login.php"]

@@ -118,8 +118,8 @@ def test_daily_stats_usa_metricas_de_eventos_de_clickhouse(session, cfg):
 
     ch2 = FakeClickHouse()
     ch2.event_stats_rows = [
-        (date(2026, 12, 27), t_net, "zone-net", 3, 2, 3),
-        (date(2026, 12, 27), t_cli, "zone-cli", 1, 1, 1),
+        (date(2026, 12, 27), t_net, "zone-net", 3, 2, 3, 1),
+        (date(2026, 12, 27), t_cli, "zone-cli", 1, 1, 1, 0),
     ]
     api2 = _base_api()
     # segunda pasada 15 min después
@@ -132,9 +132,10 @@ def test_daily_stats_usa_metricas_de_eventos_de_clickhouse(session, cfg):
     assert today_net["threats"] == 3
     assert today_net["blocked"] == 2
     assert today_net["unique_ips"] == 3
+    assert today_net["challenged"] == 1
     assert today_net["requests"] == 18501
     today_cli = stats[(date(2026, 12, 27), "zone-cli")]
-    assert (today_cli["threats"], today_cli["blocked"], today_cli["unique_ips"]) == (1, 1, 1)
+    assert (today_cli["threats"], today_cli["blocked"], today_cli["unique_ips"], today_cli["challenged"]) == (1, 1, 1, 0)
 
 
 def test_segunda_pasada_solapa_y_deduplica_por_cf_ray(session, cfg):

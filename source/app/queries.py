@@ -36,11 +36,16 @@ ACTIONS = [
 EVENT_COLUMNS = [
     "datetime", "zone_id", "client_ip", "asn", "asn_name", "country",
     "method", "path", "status", "action", "rule_id", "user_agent",
+    # Ingesta v2 (aditivo; vacíos en eventos v1 -> "sin dato (ingesta v1)")
+    "host", "query_redacted", "protocol", "scheme", "origin_status", "source",
+    "path_template", "path_category", "ua_family", "ua_tool",
 ]
 
 EVENT_SELECT_SQL = (
     "SELECT datetime, zone_id, client_ip, asn, asn_name, country, "
-    "method, path, status, action, rule_id, user_agent FROM siem.events"
+    "method, path, status, action, rule_id, user_agent, "
+    "host, query_redacted, protocol, scheme, origin_status, source, "
+    "path_template, path_category, ua_family, ua_tool FROM siem.events"
 )
 
 DAILY_SERIES_SQL = """

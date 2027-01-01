@@ -25,6 +25,10 @@
           <th>País</th>
           <th>ASN</th>
           <th>Acción</th>
+          <th>Host</th>
+          <th>Método</th>
+          <th>Status</th>
+          <th>Source</th>
           <th>Path</th>
           <th>User-Agent</th>
         </tr>
@@ -42,12 +46,19 @@
           <td>{{ ev.country }}</td>
           <td class="small" title="AS{{ ev.asn }} {{ ev.asn_name }}">AS{{ ev.asn }}{% if ev.asn_name %} · {{ ev.asn_name }}{% endif %}</td>
           <td><span class="badge action-badge">{{ ev.action or '—' }}</span></td>
-          <td class="mono path" title="{{ ev.path }}">{{ ev.path or '—' }}</td>
-          <td class="small ua" title="{{ ev.user_agent }}">{{ ev.user_agent or '—' }}</td>
+          <td class="small">{% if ev.host %}{{ ev.host }}{% else %}<span class="muted">sin dato (ingesta v1)</span>{% endif %}</td>
+          <td class="mono small">{% if ev.method %}{{ ev.method }}{% if ev.protocol %} <span class="muted">{{ ev.protocol }}</span>{% endif %}{% else %}<span class="muted">sin dato (ingesta v1)</span>{% endif %}</td>
+          <td class="mono small">{% if ev.status %}{{ ev.status }}{% if ev.origin_status %} <span class="muted" title="status origen">→ {{ ev.origin_status }}</span>{% endif %}{% else %}<span class="muted">sin dato (ingesta v1)</span>{% endif %}</td>
+          <td class="small">{% if ev.source %}{{ ev.source }}{% else %}<span class="muted">sin dato (ingesta v1)</span>{% endif %}</td>
+          <td class="mono path" title="{{ ev.path }}{% if ev.path_template and ev.path_template != ev.path %} · plantilla: {{ ev.path_template }}{% endif %}">
+            {{ ev.path or '—' }}{% if ev.query_redacted %}<span class="small muted">?{{ ev.query_redacted }}</span>{% endif %}
+            {% if ev.path_category and ev.path_category != 'other' %}<div class="small muted">{{ ev.path_category }}</div>{% endif %}
+          </td>
+          <td class="small ua" title="{{ ev.user_agent }}">{{ ev.user_agent or '—' }}{% if ev.ua_family or ev.ua_tool %}<div class="small muted">{{ ev.ua_family }}{% if ev.ua_tool %} · {{ ev.ua_tool }}{% endif %}</div>{% endif %}</td>
         </tr>
         {% else %}
         <tr>
-          <td colspan="8" class="empty">{% if errors %}Sin resultados.{% else %}No hay eventos para los filtros seleccionados.{% endif %}</td>
+          <td colspan="12" class="empty">{% if errors %}Sin resultados.{% else %}No hay eventos para los filtros seleccionados.{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

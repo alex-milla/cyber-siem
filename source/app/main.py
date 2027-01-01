@@ -21,7 +21,7 @@ from starlette.middleware.gzip import GZipMiddleware
 
 from app import access_logs
 from app.migrations import ensure_schema
-from app.routers import ai_admin, ai_api, events_api, logs_admin, settings_admin, views
+from app.routers import ai_admin, ai_api, events_api, ingest_admin, logs_admin, settings_admin, views
 from app.templating import STATIC_DIR, render
 from config_loader import load_env
 
@@ -102,6 +102,7 @@ def create_app(*, secret_key: str | None = None, init_database: bool = True) -> 
     app.include_router(views.router)
     app.include_router(ai_admin.router)
     app.include_router(settings_admin.router)
+    app.include_router(ingest_admin.router)
     app.include_router(logs_admin.router)
     app.include_router(events_api.router, prefix="/api")
     app.include_router(ai_api.router, prefix="/api")

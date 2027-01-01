@@ -255,3 +255,29 @@ class AppError(SQLModel, table=True):
 class PollState(SQLModel, table=True):
     zone_id: str = Field(primary_key=True)
     last_ts: datetime  # aware UTC; hasta dónde se ingirió en la última pasada correcta
+
+
+class PollRun(SQLModel, table=True):
+    """Salud de una pasada de ingesta por zona (migración 8; retención 90 días)."""
+
+    __tablename__ = "poll_run"
+
+    id: int | None = Field(default=None, primary_key=True)
+    zone_id: str = Field(index=True)
+    domain: str = ""
+    kind: str = "poll"  # poll | backfill
+    started_at: datetime = Field(index=True)
+    finished_at: datetime | None = None
+    window_from: datetime | None = None
+    window_to: datetime | None = None
+    events_downloaded: int = 0
+    events_inserted: int = 0
+    events_skipped: int = 0
+    truncated: bool = False
+    max_sample_interval: int = 1
+    lag_minutes: int = 0
+    gap_detected: bool = False
+    gap_from: datetime | None = None
+    gap_to: datetime | None = None
+    error: str | None = None
+    details_json: str = "{}"  # avisos auditables (país crudo, cambios de tenant...)

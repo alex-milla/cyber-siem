@@ -83,7 +83,7 @@ def test_dashboard_scope_admin_analyst_client(env):
     assert values["Peticiones hoy"] == "1.250"  # 1000 + 200 + 50
     assert values["Bloqueos hoy"] == "26"  # 20 + 5 + 1
     assert values["Eventos firewall hoy"] == "60"  # 50 + 8 + 2
-    assert values["IPs únicas hoy"] == "18"  # 12 + 4 + 2
+    assert values["IPs en eventos firewall hoy"] == "18"  # 12 + 4 + 2
     assert values["Campañas activas"] == "2"  # net (new) + cli (new)
     assert "cliente-x" in r.text and "alex-proyectos" in r.text
 
@@ -94,7 +94,7 @@ def test_dashboard_scope_admin_analyst_client(env):
     assert values["Peticiones hoy"] == "1.200"  # solo zone-net + zone-aie
     assert values["Bloqueos hoy"] == "25"
     assert values["Eventos firewall hoy"] == "58"
-    assert values["IPs únicas hoy"] == "16"  # 12 + 4
+    assert values["IPs en eventos firewall hoy"] == "16"  # 12 + 4
     assert values["Campañas activas"] == "1"  # solo net (new); aie está confirmada
     assert "cliente-x" not in r.text and "client.example" not in r.text
     assert env.campaigns["net"] in r.text
@@ -105,7 +105,7 @@ def test_dashboard_scope_admin_analyst_client(env):
     assert r.status_code == 200
     values = kpis(r.text)
     assert values["Peticiones hoy"] == "50"
-    assert values["IPs únicas hoy"] == "2"
+    assert values["IPs en eventos firewall hoy"] == "2"
     assert values["Campañas activas"] == "1"
     assert "alexmilla.net" not in r.text
     assert env.campaigns["cli"] in r.text
@@ -124,7 +124,7 @@ def test_parametros_tenant_y_zone_se_ignoran_si_no_son_del_usuario(env):
     assert r.status_code == 200
     values = kpis(r.text)
     assert values["Peticiones hoy"] == "200"
-    assert values["IPs únicas hoy"] == "4"
+    assert values["IPs en eventos firewall hoy"] == "4"
 
     r = env.client.get("/api/stats/daily?days=1")
     assert r.status_code == 200

@@ -18,6 +18,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from sqlmodel import Session, func, select
 
 from app import queries, sysinfo, updater
+from app.ingest_health import recent_alerts
 from app.auth import (
     COOKIE_NAME,
     create_session,
@@ -281,6 +282,10 @@ def dashboard(
             ({"domain": domain_by_id.get(s.zone_id, s.zone_id), "last_ts": s.last_ts} for s in states),
             key=lambda item: item["domain"],
         )
+    try:
+        ingest_alerts = recent_alerts(session, zone_ids, utcnow(), hours=24, limit=20)
+    except Exception:  # noqa: BLE001 - la salud de ingesta nunca rompe el dashboard
+        ingest_alerts = []
 
     chart_url = "/api/stats/daily?" + urlencode({"days": 14, **scope.scope_params()})
     disk = sysinfo.collect_disk_info(ch) if user.role == "admin" else None
@@ -296,6 +301,7 @@ def dashboard(
             "active_campaigns": active_campaigns,
             "recent_campaigns": recent_campaigns,
             "poll_states": poll_states,
+            "ingest_alerts": ingest_alerts,
             "chart_url": chart_url,
             "zone_domains": scope.zone_domains(),
             "zone_meta": scope.zone_meta(),

@@ -366,8 +366,8 @@ def test_migracion_1_sobre_bd_antigua_conserva_datos(tmp_path):
     assert "dedupe_key" not in cols
 
     applied = migrations.apply_migrations(eng)
-    assert applied == [1, 2, 3, 4, 5, 6, 7]
-    assert migrations.schema_version(eng) == 7
+    assert applied == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert migrations.schema_version(eng) == 8
     cols = {c["name"] for c in inspect(eng).get_columns("campaign")}
     assert {
         "rule_id", "rule_name", "selector", "dedupe_key", "created_at",
@@ -423,8 +423,8 @@ def test_derive_attack_routes_ordena_paths_por_primera_aparicion_y_limita():
 def test_ensure_schema_en_bd_nueva_aplica_migracion_y_crea_indice_unico(tmp_path):
     eng = create_engine(f"sqlite:///{(tmp_path / 'fresh.db').as_posix()}")
     applied = migrations.ensure_schema(eng)
-    assert applied == [1, 2, 3, 4, 5, 6, 7]
-    assert migrations.schema_version(eng) == 7
+    assert applied == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert migrations.schema_version(eng) == 8
     indexes = {idx["name"]: idx for idx in inspect(eng).get_indexes("campaign")}
     assert "ix_campaign_dedupe_key" in indexes and indexes["ix_campaign_dedupe_key"]["unique"]
     assert migrations.ensure_schema(eng) == []

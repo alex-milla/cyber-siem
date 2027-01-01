@@ -22,6 +22,7 @@ Historial:
   6. Límites locales: llm_profile.max_input_tokens (tope de contexto por llamada de agente) y
      llm_call_log.repair_attempts (telemetría de reintentos de reparación JSON)
   7. Logs visuales en admin: tablas access_log (accesos HTTP) y app_error (5xx/excepciones)
+  8. Salud de ingesta: tabla poll_run (última pasada por zona, huecos, truncamientos)
 """
 from __future__ import annotations
 
@@ -271,6 +272,34 @@ def _m007_admin_logs(conn: Any) -> None:
     conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_app_error_created_at ON app_error (created_at)")
 
 
+def _m008_poll_run(conn: Any) -> None:
+    """Salud de ingesta v2: última pasada por zona (sin tocar PollState ni zonas)."""
+    conn.exec_driver_sql(
+        "CREATE TABLE IF NOT EXISTS poll_run ("
+        "id INTEGER PRIMARY KEY, "
+        "zone_id VARCHAR NOT NULL DEFAULT '', "
+        "domain VARCHAR NOT NULL DEFAULT '', "
+        "kind VARCHAR NOT NULL DEFAULT 'poll', "
+        "started_at DATETIME NOT NULL, "
+        "finished_at DATETIME, "
+        "window_from DATETIME, "
+        "window_to DATETIME, "
+        "events_downloaded INTEGER NOT NULL DEFAULT 0, "
+        "events_inserted INTEGER NOT NULL DEFAULT 0, "
+        "events_skipped INTEGER NOT NULL DEFAULT 0, "
+        "truncated BOOLEAN NOT NULL DEFAULT 0, "
+        "max_sample_interval INTEGER NOT NULL DEFAULT 1, "
+        "lag_minutes INTEGER NOT NULL DEFAULT 0, "
+        "gap_detected BOOLEAN NOT NULL DEFAULT 0, "
+        "gap_from DATETIME, "
+        "gap_to DATETIME, "
+        "error VARCHAR, "
+        "details_json VARCHAR NOT NULL DEFAULT '{}')"
+    )
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_poll_run_zone_id ON poll_run (zone_id)")
+    conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS ix_poll_run_started_at ON poll_run (started_at)")
+
+
 # (número, función). Números consecutivos empezando en 1.
 MIGRATIONS: list[tuple[int, Migration]] = [
     (1, _m001_campaign_detection),
@@ -280,6 +309,7 @@ MIGRATIONS: list[tuple[int, Migration]] = [
     (5, _m005_agents_chat),
     (6, _m006_profile_limits_and_telemetry),
     (7, _m007_admin_logs),
+    (8, _m008_poll_run),
 ]
 
 

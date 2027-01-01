@@ -97,6 +97,9 @@
           <a href="/admin/settings" data-label="Ajustes" aria-label="Ajustes" class="{{ 'active' if request.url.path.startswith('/admin/settings') else '' }}"{% if request.url.path.startswith('/admin/settings') %} aria-current="page"{% endif %}>
             <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span class="nav-label">Ajustes</span>
           </a>
+          <a href="/admin/ingest" data-label="Ingesta" aria-label="Ingesta" class="{{ 'active' if request.url.path.startswith('/admin/ingest') else '' }}"{% if request.url.path.startswith('/admin/ingest') %} aria-current="page"{% endif %}>
+            <svg class="icon" aria-hidden="true"><use href="#i-events"/></svg><span class="nav-label">Ingesta</span>
+          </a>
           <a href="/admin/logs" data-label="Logs" aria-label="Logs" class="{{ 'active' if request.url.path.startswith('/admin/logs') else '' }}"{% if request.url.path.startswith('/admin/logs') %} aria-current="page"{% endif %}>
             <svg class="icon" aria-hidden="true"><use href="#i-reports"/></svg><span class="nav-label">Logs</span>
           </a>

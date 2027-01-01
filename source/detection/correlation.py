@@ -864,10 +864,26 @@ def build_campaign_evidence(
             sample_strategy = "todos"
         else:
             sample_strategy = "solo agregados"
-        limitations: list[str] = [
-            "Los logs de firewall de Cloudflare (firewallEventsAdaptive) no incluyen método HTTP, "
-            "status, cuerpo, cabeceras ni payload: si method/status están vacíos no se pueden inferir.",
-        ]
+        has_method = any(str(ev.get("method") or "") for ev in raw_events) or bool(
+            [m for m in (baseline.get("methods") or []) if m]
+        )
+        has_status = any(int(ev.get("status") or 0) for ev in raw_events)
+        limitations: list[str] = []
+        if not has_method or not has_status:
+            missing_bits = []
+            if not has_method:
+                missing_bits.append("método HTTP (method)")
+            if not has_status:
+                missing_bits.append("status")
+            limitations.append(
+                "Los eventos de este periodo no incluyen " + " ni ".join(missing_bits)
+                + " (ingesta v1 o campo ausente); no se pueden inferir. Tampoco incluyen cuerpo, "
+                "cabeceras ni payload."
+            )
+        else:
+            limitations.append(
+                "Los logs de firewall de Cloudflare no incluyen cuerpo, cabeceras ni payload de la petición."
+            )
         if events_sampled == 0 and events_total > 0:
             limitations.append("No se pudo obtener la muestra de eventos crudos; el análisis se basa en agregados.")
         elif events_total > events_sampled:
